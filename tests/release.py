@@ -1,0 +1,100 @@
+"""Black-box checks for public releases. Never print device contents."""
+import hashlib
+import json
+import os
+import re
+import subprocess as sp
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+REPO = "Vostos007/shtab-levy-updates"
+PACKAGE = "fr.vostos.shtablevy"
+SIGNER = "a9e398c64c74dc647401ece639885f08681ea5f74e9b7288ba7ba9b01a5fee84"
+SDK = Path(os.environ["ANDROID_HOME"]) / "build-tools/36.0.0"
+
+
+def run(*args):
+    return sp.check_output(args, timeout=150)
+
+
+def download(url):
+    return run("curl", "-q", "--proto", "=https", "--proto-redir", "=https",
+               "-fsSL", "--retry", "3", "--max-time", "90", url)
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def verify():
+    releases = json.loads(download(f"https://api.github.com/repos/{REPO}/releases?per_page=20"))
+    current, old = [r for r in releases if not r["draft"] and not r["prerelease"]][:2]
+    tag = os.getenv("RELEASE_TAG")
+    require(not tag or current["tag_name"] == tag, "Unexpected latest release")
+    base = f"https://github.com/{REPO}/releases"
+    previous = 0
+    for release, path in [(old, "old.apk"), (current, "new.apk")]:
+        tag = release["tag_name"]
+        require(re.fullmatch(r"v\d+\.\d+\.\d+", tag), "Invalid release tag")
+        asset, = release["assets"]
+        require(asset["name"] == "Shtab-Levy.apk", "Unexpected asset")
+        data = download(f"{base}/download/{tag}/Shtab-Levy.apk")
+        require("sha256:" + hashlib.sha256(data).hexdigest() == asset["digest"], "Digest mismatch")
+        Path(path).write_bytes(data)
+        cert = run(SDK / "apksigner", "verify", "--print-certs", path).decode()
+        require(re.findall(r"^Signer #\d+ certificate SHA-256 digest: (.+)$", cert, re.M) == [SIGNER], "Unexpected signer")
+        info = run(SDK / "aapt", "dump", "badging", path).decode().splitlines()[0].split("'")
+        require(info[1] == PACKAGE and info[5] == tag[1:] and int(info[3]) > previous, "Version mismatch")
+        previous = int(info[3])
+        print("Verified", tag, flush=True)
+    require(download(f"{base}/latest/download/Shtab-Levy.apk") == data, "Latest link mismatch")
+
+
+def shell(*args):
+    return run("adb", "shell", *args).decode().strip()
+
+
+def launch():
+    import time
+    result = shell("am", "start", "-W", "-S", "-n", PACKAGE + "/.MainActivity")
+    require("Status: ok" in result, "Launch failed")
+    time.sleep(6)
+    require(any("mCurrentFocus=" in line and PACKAGE + "/" in line for line in
+                shell("dumpsys", "window").splitlines()), "Application lost focus")
+    pss = re.search(r"TOTAL PSS:\s*(\d+)", shell("dumpsys", "meminfo", PACKAGE))
+    elapsed = re.search(r"TotalTime:\s*(\d+)", result)
+    require(pss and elapsed, "Missing launch measurements")
+    shell("uiautomator", "dump", "/data/local/tmp/view.xml")
+    root = ET.fromstring(run("adb", "exec-out", "cat", "/data/local/tmp/view.xml"))
+    buttons = [n for n in root.iter("node") if n.get("package") == PACKAGE and
+               n.get("clickable") == n.get("enabled") == "true" and n.get("class") != "android.webkit.WebView"]
+    require(buttons, "Missing interactive controls")
+    w, h = map(int, os.environ["SIZE"].split("x"))
+    for n in buttons:
+        x, y, r, b = map(int, re.findall(r"-?\d+", n.get("bounds")))
+        require(0 <= x < r <= w and 0 <= y < b <= h, "Invalid control bounds")
+    print("Launch ms", elapsed[1], "PSS KiB", pss[1], "controls", len(buttons), flush=True)
+
+
+with tempfile.TemporaryDirectory() as work:
+    os.chdir(work)
+    verify()
+    if sys.argv[1:] == ["verify"]:
+        sys.exit(0)
+    require(os.getenv("RUNNER_ENVIRONMENT") == "github-hosted" and
+            shell("getprop", "ro.kernel.qemu") == "1", "Disposable emulator required")
+    shell("wm", "size", os.environ["SIZE"])
+    shell("wm", "density", os.environ["DENSITY"])
+    shell("input", "keyevent", "82")
+    run("adb", "install", "old.apk")
+    launch()
+    run("adb", "install", "-r", "new.apk")
+    launch()
+    shell("cmd", "uimode", "night", "yes")
+    launch()
+    shell("settings", "put", "system", "font_scale", "1.3")
+    launch()
+    require(PACKAGE.encode() not in run("adb", "logcat", "-b", "crash", "-d"), "App crash")

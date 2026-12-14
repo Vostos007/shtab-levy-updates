@@ -1,0 +1,58 @@
+name: Published Android checks
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+  push:
+    paths: ['tests/release.py', '.github/workflows/release.yml']
+permissions: {}
+jobs:
+  android:
+    if: github.repository == 'Vostos007/shtab-levy-updates' && !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {api: 30, size: 720x1280, density: 320}
+          - {api: 34, size: 1080x2340, density: 420}
+          - {api: 35, size: 1440x2560, density: 480}
+    steps:
+      - name: Fetch public test revision without credentials
+        run: |
+          git init -q
+          git fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git show FETCH_HEAD:tests/release.py > release.py
+      - name: Start isolated Android
+        env:
+          API: ${{ matrix.api }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libpulse0 libxcb-cursor0 libgl1 libxkbcommon0
+          sudo chown "$USER" /dev/kvm
+          image="system-images;android-$API;google_apis;x86_64"
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          "$tools/sdkmanager" "build-tools;36.0.0" platform-tools emulator "$image" >/dev/null
+          echo no | "$tools/avdmanager" create avd -n test -d pixel_2 -k "$image" >/dev/null
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" -avd test -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect -camera-back none >"$RUNNER_TEMP/emulator.log" 2>&1 &
+          pid=$!
+          until [[ $(adb shell getprop sys.boot_completed 2>/dev/null) == 1* ]]; do
+            if ! kill -0 "$pid" || (( SECONDS >= 360 )); then
+              tail -30 "$RUNNER_TEMP/emulator.log"
+              exit 1
+            fi
+            sleep 3
+          done
+          adb shell cmd connectivity airplane-mode enable
+          adb shell svc wifi disable
+          adb shell input keyevent 82
+      - name: Verify downloads, signature, upgrade and display
+        env:
+          SIZE: ${{ matrix.size }}
+          DENSITY: ${{ matrix.density }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: python3 release.py
