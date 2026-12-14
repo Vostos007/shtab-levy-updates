@@ -4,6 +4,7 @@ import os
 import re
 import sys
 import threading
+import time
 from functools import partial
 from http.server import ThreadingHTTPServer
 
@@ -29,6 +30,10 @@ def swipe(p, selector, dx, dy, cancel=False):
                     "touchPoints": [{"x": x + dx * i / 5, "y": y + dy * i / 5}],
                 },
             )
+
+
+        if not cancel:
+            time.sleep(0.1)
         session.send(
             "Input.dispatchTouchEvent",
             {"type": "touchCancel" if cancel else "touchEnd", "touchPoints": []},

@@ -15,7 +15,7 @@ permissions: {}
 jobs:
   interface:
     if: github.repository == 'Vostos007/shtab-levy-updates' && !github.event.release.prerelease
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     env:
       TZ: Europe/Paris
     timeout-minutes: 18
@@ -32,11 +32,15 @@ jobs:
         run: gh api "repos/$GITHUB_REPOSITORY/releases?per_page=20" > "$RUNNER_TEMP/releases.json"
       - name: Install pinned browser driver
         run: |
-          test -x "$ANDROID_HOME/build-tools/36.0.0/apksigner"
-          python=$(find "$RUNNER_TOOL_CACHE/Python" -path '*/3.12.*/arm64/bin/python3.12' -print -quit)
-          "${python:-python3.12}" -m venv "$RUNNER_TEMP/ui"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0" >/dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y fonts-roboto-unhinted
+          mkdir -p "$HOME/.config/fontconfig"
+          printf '%s\n' '<fontconfig><match target="pattern"><edit name="family" mode="prepend"><string>Roboto</string></edit></match></fontconfig>' > "$HOME/.config/fontconfig/fonts.conf"
+          fc-match system-ui | grep -F Roboto
+          python3.12 -m venv "$RUNNER_TEMP/ui"
           "$RUNNER_TEMP/ui/bin/pip" install --only-binary=:all: --require-hashes -r tests/ui-requirements.txt
-          echo "CHROMIUM_PATH=/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" >> "$GITHUB_ENV"
+          echo "CHROMIUM_PATH=$(command -v google-chrome)" >> "$GITHUB_ENV"
       - name: Test signed application
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
