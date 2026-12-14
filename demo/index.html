@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en"><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Local dates</title>
+<style>body{font:18px system-ui;margin:2rem auto;max-width:28rem;padding:1rem}button{padding:1rem;font:inherit}output{display:block;margin:1rem 0}</style>
+<h1>Local dates</h1>
+<output aria-live="polite"></output>
+<button id="prev">Previous</button> <button id="next">Next</button>
+<script src="dates.js"></script>
+<script>
+const {ymd,add,monday}=LocalDates;
+let day=ymd(new Date());
+function shift(n){
+  day=add(day,n);
+  document.querySelector("output").textContent=day+" · Week of "+monday(day);
+}
+document.querySelector("#prev").onclick=()=>shift(-1);
+document.querySelector("#next").onclick=()=>shift(1);
+shift(0);
+</script></html>
