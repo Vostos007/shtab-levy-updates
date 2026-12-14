@@ -1,0 +1,175 @@
+"""Check the four tracker views at mobile widths and with larger text."""
+import os
+import sys
+import threading
+from functools import partial
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+from playwright.sync_api import expect, sync_playwright
+
+from support import QuietHandler, TODAY, journal, tab
+
+
+def check_bounds(page, view):
+    width = page.viewport_size["width"]
+    assert page.evaluate("document.documentElement.scrollWidth") == width, (view, width)
+    clipped = page.locator(
+        f"#@ui_abca4de9dd94d3ac2db9 a, #@ui_5b128c47d450216e613a{view} :is(button,input:not([type=file]),select,summary)"
+    ).evaluate_all("""elements => elements.filter(el => {
+        if (!el.getClientRects().length || el.closest('.scroll')) return false;
+        const box = el.getBoundingClientRect();
+        return box.width && (box.left < -1 || box.right > innerWidth + 1);
+    }).map(el => el.id || el.textContent.trim())""")
+    assert not clipped, (view, width, clipped)
+    for selector in ("#@ui_c1a5075d525119e1ef10 button", "#@ui_abca4de9dd94d3ac2db9 a"):
+        assert page.locator(selector).evaluate_all("""els => els.every(el => {
+            if (!el.offsetHeight) return true;
+            const box = el.getBoundingClientRect();
+            const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+            while (walker.nextNode()) {
+                const range = document.createRange();
+                range.selectNodeContents(walker.currentNode);
+                for (const rect of range.getClientRects()) {
+                    if (rect.left < box.left-1 || rect.right > box.right+1) return false;
+                }
+            }
+            return true;
+        })"""), (selector, view, width)
+
+
+def check(browser, url, images=None):
+    with journal(browser, url) as page:
+        for width, scale, theme in [(390, 100, 'light'), (360, 100, 'dark'), (320, 150, 'light'), (900, 100, 'dark')]:
+            page.set_viewport_size({"width":width, "height":844})
+            page.emulate_media(color_scheme=theme)
+            page.evaluate("scale => document.documentElement.style.fontSize = scale + '%'", scale)
+            for view in ('jour', 'calendrier', 'notes', 'reglages'):
+                tab(page, view)
+                page.locator(f'#@ui_5b128c47d450216e613a{view}.on').wait_for()
+                page.evaluate('scrollTo(0,0)')
+                check_bounds(page, view)
+                if view == 'calendrier':
+                    page.locator('#@ui_d27b8c2e1cf51d1e36ee summary').click()
+                    check_bounds(page, view)
+                    page.locator('#@ui_d27b8c2e1cf51d1e36ee summary').click()
+                if view == 'jour':
+                    menu = page.locator('[data-mission-menu]').first
+                    menu.click()
+                    check_bounds(page, view)
+                    for selector in ('#@ui_d5519d3c29a3b2a29be7 label', '#@ui_d5519d3c29a3b2a29be7 .stp button', '.mission-more', '.mission-points', '.mission-repeat',
+                                     '.day-mission-actions button:visible', '#@ui_c1a5075d525119e1ef10 button', '.daynav button', '#@ui_abca4de9dd94d3ac2db9 a'):
+                        sizes = page.locator(selector).evaluate_all("""els => els.filter(el => el.offsetHeight)
+                            .map(el => [el.offsetWidth,el.offsetHeight])""")
+                        assert sizes and all(min(size)>=48 for size in sizes), (width, selector, sizes)
+                    menu.click()
+                    expect(page.locator('#@ui_6109320e5d68317e7f29')).to_contain_text('Пианино')
+                    if width == 390:
+                        first = page.locator('#@ui_d5519d3c29a3b2a29be7 label').first.bounding_box()
+                        assert first['y']+first['height'] < page.locator('#@ui_abca4de9dd94d3ac2db9').bounding_box()['y']
+                        page.evaluate("document.documentElement.dataset.home='time'")
+                        quick = page.locator('#@ui_c1a5075d525119e1ef10').bounding_box()
+                        assert quick['y']+quick['height'] < page.locator('#@ui_abca4de9dd94d3ac2db9').bounding_box()['y']
+                        page.evaluate("document.documentElement.dataset.home='tasks'")
+                if view == 'reglages' and scale > 100:
+                    page.locator('#@ui_8afceb9f82224d9889bf > summary').click()
+                    for group in page.locator('#@ui_3de522d5ced263d7de8d details.grp').all():
+                        group.locator('summary').click()
+                        check_bounds(page, view)
+                        group.locator('summary').click()
+                if images and width in (360,390):
+                    page.screenshot(path=str(images / f'{view}-{theme}.png'))
+        tab(page, 'jour')
+        page.locator('#@ui_305b998e7ec1b6146f4f').fill('')
+        expect(page.locator('#@ui_305b998e7ec1b6146f4f')).to_have_value(TODAY)
+        page.locator('#@ui_c1a5075d525119e1ef10 [data-addm="15"]').click()
+        expect(page.locator('#@ui_f839161355091fcd9e33')).to_have_value('15')
+        expect(page.locator('[data-k="seul"]')).to_be_hidden()
+        page.locator('#@ui_d5519d3c29a3b2a29be7 [data-k="devoirs"]').locator('..').click()
+        expect(page.locator('[data-k="seul"]')).to_be_visible()
+        expect(page.locator('#@ui_d5519d3c29a3b2a29be7 [data-k="devoirs"]')).to_be_checked()
+        page.locator('#@ui_d5519d3c29a3b2a29be7 [data-step="5"]').first.click()
+        expect(page.locator('#@ui_d5519d3c29a3b2a29be7 [data-qk="piano"]')).to_have_value('5')
+        solo = page.locator('[data-k="seul"]')
+        points = page.locator('[data-score-day="devoirs"]')
+        expect(points).to_have_text('+2')
+        solo.check()
+        expect(points).to_have_text('+4')
+        expect(page.locator('#@ui_81a1411694585d571a32')).to_contain_text('дела 4')
+        expect(page.locator('#@ui_75115d541400ce4f7ebc')).to_have_text('Осталось 25 мин')
+        points.click()
+        expect(page.locator('#@ui_cdabd55cbfa8e752fdc8')).to_have_value('2')
+        page.locator('#@ui_7d47f3a9e0d78e81dce2').click()
+        solo.uncheck()
+        expect(points).to_have_text('+2')
+        for field,amount in [('#@ui_f839161355091fcd9e33','15'),('[data-qk="piano"]','5')]:
+            page.locator(field).fill('-5')
+            page.locator(field).blur()
+            expect(page.locator(field)).to_have_value(amount)
+        today=page.evaluate("async date => (await @ui_43b7c75d56f02a885fd7.snapshot()).days[date]", TODAY)
+        page.locator('#@ui_84fd9bac333ad7915434').click()
+        expect(page.locator('#@ui_f839161355091fcd9e33')).to_have_value('0')
+        page.locator('#@ui_358784a42077a40f61bb').click()
+        expect(page.locator('#@ui_f839161355091fcd9e33')).to_have_value('15')
+        assert today['used']==15 and today['q']['piano']==5 and today['c']['devoirs']
+
+        page.set_viewport_size({"width":320,"height":740})
+        page.evaluate("document.documentElement.style.fontSize = '150%'")
+        name = "Подготовить" * 7
+        page.locator('#@ui_0fdb53fdc03390b555ac').click()
+        page.locator('#@ui_b8a32d22b68d89af013d').fill(name)
+        page.locator('#@ui_73532fc9b73d17319c6d').click()
+        expect(page.locator('#@ui_d5519d3c29a3b2a29be7 label').filter(has_text=name)).to_be_visible()
+        check_bounds(page, 'jour')
+        page.locator('[data-mission-menu]').last.click()
+        page.locator('[data-remove-day]').click()
+        undo = page.locator('#@ui_9c5f6be9ed8f73313e81')
+        expect(undo).to_be_focused()
+        expect(undo).to_be_in_viewport(ratio=1)
+        undo.click()
+        expect(page.locator('#@ui_d5519d3c29a3b2a29be7 label').filter(has_text=name)).to_be_visible()
+
+        tab(page, 'notes')
+        page.locator('#@ui_22b29cdcd3d942bf7f09').fill('17.75')
+        for field in ('#@ui_5b930a453e6978022c0b','#@ui_22b29cdcd3d942bf7f09'):
+            assert page.locator(field).evaluate('e=>e.scrollWidth<=e.clientWidth+1')
+
+        tab(page, 'calendrier')
+        page.locator('#@ui_c5cd76425e5654ab4450').fill('Тренировка в бассейне')
+        page.locator('#@ui_d27b8c2e1cf51d1e36ee summary').click()
+        page.locator('#@ui_7c23fbe0f035e2209e06').select_option('w')
+        page.locator('#@ui_e6836137d1864de4db99').fill('Взять форму и бутылку воды')
+        page.locator('#@ui_e4bb341779151d554027').click()
+        remove=page.locator('#@ui_6efc43d38f2a4ef370af [data-ed]')
+        remove.click()
+        expect(page.locator('[data-all]')).to_have_text('Удалить всю серию')
+        check_bounds(page, 'calendrier')
+        assert page.locator('#@ui_6efc43d38f2a4ef370af .li, #@ui_6efc43d38f2a4ef370af button, #@ui_6efc43d38f2a4ef370af span').evaluate_all(
+            'els=>els.every(e=>e.scrollWidth<=e.clientWidth+1)')
+        page.locator('[data-cancel-removal]').click()
+        expect(remove).to_be_focused()
+        expect(remove).to_have_text('✕')
+        remove.click()
+        tab(page, 'jour')
+        tab(page, 'calendrier')
+        expect(remove).to_have_text('✕')
+        expect(page.locator('[data-all]')).to_have_count(0)
+        page.locator('#@ui_126912a56378add0c9bf').click()
+        page.locator('#@ui_63df3c5070f861edacbb').click()
+        expect(page.locator('#@ui_f28c5d59eb1307e88ffc .sel')).to_have_attribute('data-cd',TODAY)
+        expect(page.locator('#@ui_3de4d16effd842018c58')).to_have_value(TODAY)
+        expect(page.locator('#@ui_6efc43d38f2a4ef370af')).to_contain_text('Тренировка в бассейне')
+        remove.click()
+        page.locator('[data-all]').click()
+        expect(page.locator('#@ui_6efc43d38f2a4ef370af')).to_contain_text('Событий нет')
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot().then(s=>Object.keys(s.events).length)') == 0
+
+
+if __name__ == '__main__':
+    source = sys.argv[1] if len(sys.argv)>1 else 'www'
+    images = Path(sys.argv[2]) if len(sys.argv)>2 else None
+    with ThreadingHTTPServer(('127.0.0.1',0),partial(QuietHandler,directory=source)) as server:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        with sync_playwright() as pw, pw.chromium.launch(executable_path=os.getenv('CHROMIUM_PATH')) as browser:
+            check(browser, f'http://127.0.0.1:{server.server_port}', images)
+    print('PASS four layouts, enlarged text, themes, touch targets and selected-day writes')

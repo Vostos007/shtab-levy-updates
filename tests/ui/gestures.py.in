@@ -1,0 +1,238 @@
+"""Touch input, short viewports, back navigation and unfinished edits."""
+
+import os
+import re
+import sys
+import threading
+from functools import partial
+from http.server import ThreadingHTTPServer
+
+from support import add
+from support import TODAY, QuietHandler, journal, planner, tab
+from playwright.sync_api import expect, sync_playwright
+from support import snap
+
+
+def swipe(p, selector, dx, dy, cancel=False):
+    target = p.locator(selector)
+    target.scroll_into_view_if_needed()
+    box = target.bounding_box()
+    x = box["x"] + box["width"] / 2
+    y = box["y"] + box["height"] / 2
+    session = p.context.new_cdp_session(p)
+    try:
+        for i in range(6):
+            session.send(
+                "Input.dispatchTouchEvent",
+                {
+                    "type": "touchMove" if i else "touchStart",
+                    "touchPoints": [{"x": x + dx * i / 5, "y": y + dy * i / 5}],
+                },
+            )
+        session.send(
+            "Input.dispatchTouchEvent",
+            {"type": "touchCancel" if cancel else "touchEnd", "touchPoints": []},
+        )
+    finally:
+        session.detach()
+
+
+def numbers(browser, url):
+    record = {"used": 45, "q": {"piano": 25}}
+    with journal(browser, url, touch=True, days={TODAY: record}) as p:
+        tab(p, "jour")
+        for field, initial in [("#@ui_f839161355091fcd9e33", 45), ('[data-qk="piano"]', 25)]:
+            control = p.locator(field)
+            before = snap(p)
+            control.fill("")
+            control.press("Tab")
+            expect(control).to_have_value(str(initial))
+            assert snap(p) == before
+            control.tap()
+            p.keyboard.type("7")
+            expect(control).to_have_value("7")
+            control.press("Enter")
+            expect(control).not_to_be_focused()
+            control.fill("0")
+            control.blur()
+            expect(control).to_have_value("0")
+        after = snap(p)["days"][TODAY]
+        assert after["used"] == 0 and after["q"]["piano"] == 0
+    print("PASS empty edits restore values, first tap replaces, explicit zero saves")
+
+
+def dates(browser, url):
+    with journal(browser, url, touch=True) as p:
+        before = snap(p)
+        planner(p)
+        field = p.locator("#@ui_b8a32d22b68d89af013d")
+        field.fill("Найти мяч")
+        swipe(p, "#@ui_c62ca0d5d2b778fe2bf0", -64, 1)
+        expect(p.locator("#@ui_305b998e7ec1b6146f4f")).to_have_value("2026-12-08")
+        expect(p.locator("#@ui_65eb2d37c8d03e80d6c1")).to_be_hidden()
+        swipe(p, "#@ui_c62ca0d5d2b778fe2bf0", 63, 2, True)
+        expect(p.locator("#@ui_305b998e7ec1b6146f4f")).to_have_value("2026-12-08")
+        swipe(p, "#@ui_c62ca0d5d2b778fe2bf0", 64, 1)
+        expect(field).to_be_visible()
+        expect(field).to_have_value("Найти мяч")
+        tab(p, "calendrier")
+        swipe(p, "#@ui_f28c5d59eb1307e88ffc", -109, 2)
+        expect(p.locator("#@ui_de2a90fead844aefbbe6")).to_contain_text("2027")
+        expect(p.locator("#@ui_3de4d16effd842018c58")).to_have_value("2027-01-07")
+        swipe(p, "#@ui_f28c5d59eb1307e88ffc", 109, 2)
+        expect(p.locator("#@ui_3de4d16effd842018c58")).to_have_value(TODAY)
+        p.locator('[data-cd="2026-12-10"]').tap()
+        tab(p, "jour")
+        expect(field).to_be_hidden()
+        tab(p, "calendrier")
+        p.locator('[data-cd="' + TODAY + '"]').tap()
+        tab(p, "jour")
+        expect(field).to_have_value("Найти мяч")
+        assert snap(p) == before
+    print(
+        "PASS swipe dates and month boundaries, cancelled gesture and date-scoped drafts"
+    )
+
+
+def sheets(browser, url):
+    with journal(browser, url, touch=True) as p:
+        tab(p, "calendrier")
+        tab(p, "jour")
+        before = snap(p)
+        points = p.locator('[data-score-day="piano"]')
+        points.tap()
+        p.go_back()
+        expect(p.locator("#@ui_5e1c26b2f7c5b8ae6e0b")).to_be_hidden()
+        expect(p.locator("#@ui_f2ee79028583b7e7fedb")).to_be_visible()
+        expect(points).to_be_focused()
+        points.tap()
+        swipe(p, "#@ui_d326640c686bf5772c83", 2, 96, True)
+        expect(p.locator("#@ui_5e1c26b2f7c5b8ae6e0b")).to_be_visible()
+        swipe(p, "#@ui_d326640c686bf5772c83", 3, 96)
+        expect(p.locator("#@ui_5e1c26b2f7c5b8ae6e0b")).to_be_hidden()
+        expect(points).to_be_focused()
+        assert snap(p) == before
+
+        p.evaluate("() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done())))")
+        points.tap()
+        p.locator("#@ui_cdabd55cbfa8e752fdc8").fill("8")
+        p.once("dialog", lambda d: d.dismiss())
+        assert p.evaluate("pinkyDoBack()")
+        expect(p.locator("#@ui_cdabd55cbfa8e752fdc8")).to_have_value("8")
+        assert snap(p) == before
+        p.locator("#@ui_cdabd55cbfa8e752fdc8").press("Enter")
+        expect(p.locator("#@ui_5e1c26b2f7c5b8ae6e0b")).to_be_hidden()
+        assert (
+            next(i for i in snap(p)["days"][TODAY]["missions"] if i["k"] == "piano")[
+                "pts"
+            ]
+            == 8
+        )
+        tab(p, "reglages")
+        p.locator("#@ui_79d6bf5458763fb39094").tap()
+        expect(p.locator("#@ui_c60e1fed7a2279838659")).to_be_focused()
+        p.touchscreen.tap(8, 15)
+        expect(p.locator("#@ui_e847beb725567932c2f5")).to_be_hidden()
+        expect(p.locator("#@ui_79d6bf5458763fb39094")).to_be_focused()
+        assert p.evaluate("pinkyDoBack()")
+        expect(p.locator("#@ui_f2ee79028583b7e7fedb")).to_be_visible()
+        p.locator("#@ui_10910087de24bfcabe85").tap()
+        p.locator("#@ui_5a2571520c6265968af1").fill("Léo")
+        assert p.evaluate("pinkyDoBack()")
+        expect(p.locator("#@ui_669965d6f3a94a44021a")).to_be_hidden()
+        p.locator("#@ui_10910087de24bfcabe85").tap()
+        expect(p.locator("#@ui_5a2571520c6265968af1")).to_have_value("Léo")
+        swipe(p, "#@ui_814c1c2ad16da79f06a6", 1, 96)
+        expect(p.locator("#@ui_669965d6f3a94a44021a")).to_be_hidden()
+        assert p.evaluate("pinkyDoBack()") is False
+    print(
+        "PASS swipe, backdrop, native and browser Back, save, focus and dirty dismissal"
+    )
+
+
+def keyboard(browser, url):
+    with journal(browser, url, touch=True) as p:
+        tab(p, "reglages")
+        p.locator("#@ui_79d6bf5458763fb39094").tap()
+        p.locator("#@ui_f4fefd9d93335781e4a4").tap()
+        p.set_viewport_size({"width": 390, "height": 386})
+        expect(p.locator("html")).to_have_class(re.compile(r".*\bime\b.*"))
+        expect(p.locator("#@ui_f4fefd9d93335781e4a4")).to_be_in_viewport(ratio=1)
+        expect(p.locator("#@ui_867ee87fc46053033305")).to_be_in_viewport(ratio=1)
+        assert p.locator("#@ui_f4fefd9d93335781e4a4").evaluate(
+            'e=>e.getBoundingClientRect().bottom<=document.querySelector("#@ui_867ee87fc46053033305").getBoundingClientRect().top'
+        )
+        p.set_viewport_size({"width": 390, "height": 844})
+        p.locator("#@ui_215ad621e14c16f967a6").tap()
+        expect(p.locator("#@ui_abca4de9dd94d3ac2db9")).to_be_visible()
+        tab(p, "jour")
+        p.locator('[data-score-day="piano"]').tap()
+        p.locator("#@ui_cdabd55cbfa8e752fdc8").tap()
+        p.set_viewport_size({"width": 390, "height": 380})
+        expect(p.locator("#@ui_cdabd55cbfa8e752fdc8")).to_be_in_viewport(ratio=1)
+        expect(p.locator("#@ui_db66f042abdb59cd33e8")).to_be_in_viewport(ratio=1)
+    print("PASS reduced keyboard area keeps number and actions accessible")
+
+
+def family(browser, url):
+    with journal(browser, url, touch=True) as p:
+        add(p, steps=["Первый", "Второй", "Третий"])
+        p.locator("#@ui_3b4a97494d30cbcfb571").tap()
+        step = p.locator("#@ui_bb7b041e61ae082b871a")
+        swipe(p, "#@ui_bb7b041e61ae082b871a", 0, 1, True)
+        step.tap()
+        expect(step).to_have_text("Второй")
+        step.tap()
+        expect(step).to_have_text("Второй")
+        assert [s["done"] for s in snap(p)["familyGoals"][0]["steps"]] == [
+            True,
+            False,
+            False,
+        ]
+    print("PASS cancelled touch followed by tap and protection from double completion")
+
+
+def navigation_guards(browser, url):
+    with journal(browser, url, touch=True, native=True) as p:
+        planner(p)
+        p.locator("#@ui_b8a32d22b68d89af013d").fill("Новая миссия")
+        swipe(p, "#@ui_c62ca0d5d2b778fe2bf0", -67, 1)
+        tab(p, "reglages")
+        dismissed = []
+
+        def decline(dialog):
+            dismissed.append(dialog.message)
+            dialog.dismiss()
+
+        p.on("dialog", decline)
+        p.locator("#@ui_357460f91b7c1e67af33").click()
+        expect(p.locator("#@ui_357460f91b7c1e67af33")).to_be_enabled()
+        assert (
+            len(dismissed) == 1
+            and "черновик" in dismissed[0]
+            and p.evaluate("installs") == 0
+        )
+        tab(p, "jour")
+        p.locator("#@ui_84fd9bac333ad7915434").tap()
+        expect(p.locator("#@ui_b8a32d22b68d89af013d")).to_have_value("Новая миссия")
+        p.evaluate("localStorage.setItem('@ui_d0cfd6ca05141f1982c6.profiles.v1','invalid')")
+        p.reload()
+        expect(p.locator("#@ui_636f1466b80e3fc87fd0")).to_contain_text("список детей")
+        assert p.evaluate("pinkyDoBack()") is False
+    print(
+        "PASS updates warn about unsubmitted drafts and startup errors do not trap Back"
+    )
+
+
+if __name__ == "__main__":
+    folder = sys.argv[1] if len(sys.argv) > 1 else "www"
+    with ThreadingHTTPServer(
+        ("127.0.0.1", 0), partial(QuietHandler, directory=folder)
+    ) as srv:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        with (
+            sync_playwright() as pw,
+            pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH")) as browser,
+        ):
+            for check in (numbers, dates, sheets, keyboard, family, navigation_guards):
+                check(browser, f"http://127.0.0.1:{srv.server_port}")

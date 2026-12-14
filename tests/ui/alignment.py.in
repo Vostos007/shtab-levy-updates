@@ -1,0 +1,196 @@
+"""Measure rendered UI geometry and icon ink on isolated, synthetic journal entries."""
+import base64
+import json
+import os
+import sys
+import threading
+from datetime import datetime, timezone
+from functools import partial
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+from support import QuietHandler, TODAY, ready
+
+GEOMETRY = (Path(__file__).resolve().parents[1] / "web/geometry.js").read_text()
+CONTROLS = Path(__file__).with_name("alignment.js").read_text()
+SCAN = f"() => ({GEOMETRY})({CONTROLS})"
+TRIALS = [(320,150,"light"), (360,100,"dark"), (390,125,"dark"), (412,100,"light"), (900,100,"dark")]
+SAMPLE = dict(format="@ui_d0cfd6ca05141f1982c6", version=2, settings=None,
+              days={TODAY:dict(used=60, c={"devoirs":True}, q={"piano":15})},
+              events={"e":dict(date=TODAY, title="Atelier de musique", kind="piano", rep="w", time="16:30")},
+              grades={"g":dict(date=TODAY, sub="Français", val=17, max=20)},
+              familyGoals=[dict(id="g",wish="Une journée en famille",promise="Samedi",fulfilled=False,
+                                steps=[dict(id="s",text="Choisir le trajet",done=False)])])
+
+
+INK = """async data => {
+  const img=await createImageBitmap(new Blob([Uint8Array.from(atob(data),c=>c.charCodeAt(0))]));
+  const canvas=new OffscreenCanvas(img.width,img.height), ctx=canvas.getContext("2d");
+  ctx.drawImage(img,0,0);
+  const {width:w,height:h,data:p}=ctx.getImageData(0,0,img.width,img.height);
+  const sample=(6*w+6)*4;
+  let left=w,right=-1,top=h,bottom=-1;
+  for(let y=5;y<h-5;y++)for(let x=5;x<w-5;x++){
+    const i=(y*w+x)*4;
+    if(Math.max(...[0,1,2].map(c=>Math.abs(p[i+c]-p[sample+c])))<55)continue;
+    left=Math.min(left,x);right=Math.max(right,x);top=Math.min(top,y);bottom=Math.max(bottom,y);
+  }
+  return {x:(left+right+1-w)/2,y:(top+bottom+1-h)/2,width:right-left+1,height:bottom-top+1};
+}"""
+
+
+def check_detection(page):
+    """Prove that a centered SVG with a displaced drawing also fails the gate."""
+    for css, expected in [
+        ("#@ui_84fd9bac333ad7915434 path {transform:translateY(4px)}", "drawing y offset"),
+        ("#@ui_c6c1c9a9c8543f1e4cd9 {transform:translateX(-20px)}", "overlaps label.date-control.date-pick"),
+        ("#@ui_c1a5075d525119e1ef10 button:first-child {text-indent:100px}", "text exceeds right"),
+        ("#@ui_84fd9bac333ad7915434 svg {display:none}", "#@ui_84fd9bac333ad7915434 missing navigation icon"),
+    ]:
+        style = page.add_style_tag(content=css)
+        try:
+            issues = page.evaluate(SCAN)["issues"]
+            if not any(expected in issue for issue in issues):
+                raise AssertionError(f"Undetected layout change: {css} ({issues})")
+        finally:
+            style.evaluate("el=>el.remove()")
+
+
+def check(browser, url):
+    errors = set()
+    states = boxes = icons = 0
+    for language in ("ru", "fr", "en"):
+        page = browser.new_page(locale=language, reduced_motion="reduce", timezone_id="Europe/Paris")
+        page.set_default_timeout(6000)
+        page.on("pageerror", lambda e: errors.add(str(e)))
+        page.clock.set_fixed_time(datetime(2026, 12, 7, 12, tzinfo=timezone.utc))
+        page.goto(url)
+        ready(page)
+
+
+        for value in page.locator('meta[name="viewport"]').evaluate_all("els=>els.map(e=>e.content)"):
+            if "viewport-fit=cover" in "".join(value.lower().split()):
+                raise AssertionError("Android system bars and cutouts must stay outside the WebView")
+        page.evaluate("sample => @ui_43b7c75d56f02a885fd7.importOnce(sample)", SAMPLE)
+        page.reload()
+        ready(page)
+        if page.locator("html").get_attribute("lang") != language:
+            raise AssertionError(f"Unexpected language for {language}")
+        page.evaluate("document.fonts.ready")
+
+        def measure(state):
+            nonlocal states, boxes
+            result = page.evaluate(SCAN)
+            states += 1
+            boxes += result["checked"]
+            errors.update(f"{case} {state} {issue}" for issue in result["issues"])
+
+        def click(selector):
+            page.locator(selector).first.evaluate("e=>e.click()")
+
+        def ink(selectors):
+            nonlocal icons
+            for selector in selectors:
+                target = page.locator(selector).first
+                target.evaluate('e=>e.scrollIntoView({block:"center"})')
+                data = target.screenshot(scale="css")
+                ink_box = page.evaluate(INK, base64.b64encode(data).decode())
+                icons += 1
+                if max(abs(ink_box["x"]),abs(ink_box["y"])) > 1 or min(ink_box["width"],ink_box["height"]) < 2:
+                    errors.add(f"{case} {selector} ink {ink_box}")
+
+        if language == "ru":
+            check_detection(page)
+        for width, scale, theme in TRIALS:
+            case = f"{language} {width}px {scale}% {theme}"
+            page.set_viewport_size({"width":width,"height":812})
+            page.emulate_media(color_scheme=theme)
+            page.evaluate("scale=>document.documentElement.style.fontSize=scale+'%'",scale)
+            for view in ("jour", "calendrier", "notes", "reglages"):
+                click(f'#@ui_abca4de9dd94d3ac2db9 a[data-v="{view}"]')
+                page.locator(f'#@ui_5b128c47d450216e613a{view}.on').wait_for()
+                page.evaluate("window.scrollTo(0,0)")
+                measure(view)
+                if view == "jour":
+                    if width == 412:
+                        ink(["#@ui_84fd9bac333ad7915434",".date-pick","#@ui_c6c1c9a9c8543f1e4cd9","#@ui_bbd4a3770d9e9176a3c2 button:first-child",
+                             "#@ui_bbd4a3770d9e9176a3c2 button:last-child",".mission-more"])
+                    click('#@ui_c6c1c9a9c8543f1e4cd9')
+                    page.locator('#@ui_358784a42077a40f61bb').wait_for()
+                    measure("other day")
+                    click('#@ui_358784a42077a40f61bb')
+                    click('#@ui_eb024fe0583b512af526 summary')
+                    click('.wkd summary')
+                    click('[data-mission-menu]')
+                    measure("day-options")
+                    click('#@ui_0fdb53fdc03390b555ac')
+                    measure("catalog")
+                    click('#@ui_0fdb53fdc03390b555ac')
+                    for mode in ("score", "repeat"):
+                        click(f'[data-{mode}-day="piano"]')
+                        page.locator('#@ui_5e1c26b2f7c5b8ae6e0b:not([hidden])').wait_for()
+                        measure(mode)
+                        click('#@ui_7d47f3a9e0d78e81dce2')
+                    click('#@ui_3b4a97494d30cbcfb571')
+                    click('#@ui_fd9d1f66f5c62894bc06')
+                    page.locator('#@ui_b913880c39b6bb8d865d').wait_for()
+                    measure("goal")
+                    click('#@ui_60ad495caefa424a1eca')
+                    for stat in ("screen","balance","rank","phase"):
+                        click(f'[data-stat="{stat}"]')
+                        page.locator('#@ui_4ff44b7d19b60e8b3afc').wait_for()
+                        measure(stat)
+                        click(f'[data-stat="{stat}"]')
+                elif view == "calendrier":
+                    if width == 412:
+                        ink(["#@ui_b2389c253335a79052ac","#@ui_126912a56378add0c9bf"])
+                    click('#@ui_126912a56378add0c9bf')
+                    measure("other month")
+                    click('#@ui_b2389c253335a79052ac')
+                    click('#@ui_d27b8c2e1cf51d1e36ee summary')
+                    click('[data-ed]')
+                    measure("event")
+                    click('[data-cancel-removal]')
+                elif view == "notes":
+                    click('[data-del]')
+                    measure("grade")
+                    click('[data-cancel-removal]')
+                else:
+                    page.locator('.preferences details').evaluate_all("els=>els.forEach(e=>e.open=true)")
+                    measure("expanded settings")
+                    page.locator('#@ui_00117aed39a9c7e1ef6f').set_input_files({
+                        "name":"backup-2026-12-07.json", "mimeType":"application/json",
+                        "buffer":json.dumps(dict(SAMPLE,createdAt="2026-12-07T12:00:00Z")).encode()})
+                    page.locator('#@ui_3277fd58a0efb7fc03dc').wait_for()
+                    measure("backup")
+                    click('#@ui_008f7dae838191865581')
+                    click('[data-ms="piano"]')
+                    measure("bulk")
+                    click('[data-bk="none"]')
+                    click('[data-mg="piano"]')
+                    page.locator('#@ui_5e1c26b2f7c5b8ae6e0b:not([hidden])').wait_for()
+                    measure("mission editor")
+                    click('#@ui_7d47f3a9e0d78e81dce2')
+                    click('[data-school-dow]')
+                    page.locator('#@ui_2f04c373c8a74073b688').wait_for()
+                    measure("unsaved settings")
+                    click('#@ui_d85c06e67e3c767f747f')
+                    page.locator('.preferences details').evaluate_all("els=>els.forEach(e=>e.open=false)")
+            page.locator('details[open]').evaluate_all("els=>els.forEach(e=>e.open=false)")
+        page.close()
+    print(f"Checked {boxes} visible elements across {states} states and {icons} icon screenshots")
+    if errors:
+        raise AssertionError("\n"+"\n".join(sorted(errors)))
+
+
+if __name__ == "__main__":
+    source = Path(sys.argv[1] if len(sys.argv)>1 else 'www').resolve(strict=True)
+    if not (source/'index.html').is_file():
+        raise FileNotFoundError(source/'index.html')
+    with ThreadingHTTPServer(('127.0.0.1',0),partial(QuietHandler,directory=source)) as server:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        chrome = Path("/usr/bin/google-chrome")
+        executable = os.getenv("CHROMIUM_PATH") or (str(chrome) if chrome.is_file() else None)
+        with sync_playwright() as pw, pw.chromium.launch(executable_path=executable) as browser:
+            check(browser, f'http://127.0.0.1:{server.server_port}')

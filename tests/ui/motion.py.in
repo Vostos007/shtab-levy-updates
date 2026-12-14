@@ -1,0 +1,226 @@
+"""Check scroll, keyboard focus and repeated edits on the real tracker."""
+import os
+import sys
+import threading
+from functools import partial
+from http.server import ThreadingHTTPServer
+
+from playwright.sync_api import expect, sync_playwright
+from support import QuietHandler, TODAY, journal, tab
+
+
+def check_touch_surface(page):
+    expect(page.locator('.view.on')).to_have_css('opacity', '1')
+    controls = page.locator('a[href], button, input, select, textarea, label, summary, .wk [data-d]')
+    highlighted = controls.evaluate_all("""elements => elements
+        .filter(el => el.getClientRects().length &&
+            getComputedStyle(el).webkitTapHighlightColor !== 'rgba(0, 0, 0, 0)')
+        .map(el => el.id || el.tagName)""")
+    assert not highlighted, highlighted
+
+
+def check_mission_swipes(page):
+    mark = page.locator('[data-k="m12"]')
+    label = mark.locator('..')
+    menu = page.locator('[data-mission-menu="m12"]')
+    session = page.context.new_cdp_session(page)
+
+    def swipe(target, dx, dy, end='touchEnd'):
+        target.evaluate("el => el.scrollIntoView({block:'center'})")
+        box = target.bounding_box()
+        x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+        initial_scroll = page.evaluate('scrollY')
+        session.send('Input.dispatchTouchEvent', {
+            'type': 'touchStart', 'touchPoints': [{'x': x, 'y': y}]
+        })
+        for tick in range(1, 7):
+            session.send('Input.dispatchTouchEvent', {
+                'type': 'touchMove',
+                'touchPoints': [{'x': x + dx * tick / 6, 'y': y + dy * tick / 6}]
+            })
+            page.evaluate('() => new Promise(requestAnimationFrame)')
+        session.send('Input.dispatchTouchEvent', {'type': end, 'touchPoints': []})
+        return initial_scroll
+
+    before = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+    swipe(label, -80, 4)
+    expect(menu).to_have_attribute('aria-expanded', 'true')
+    expect(page.locator('[data-remove-day]:visible')).to_have_count(1)
+    expect(mark).not_to_be_checked()
+    expect(page.get_by_role('button', name='Заменить: Миссия 12')).to_be_visible()
+    swipe(label, 80, 0)
+    expect(menu).to_have_attribute('aria-expanded', 'false')
+    swipe(label, -90, 2, 'touchCancel')
+    expect(menu).to_have_attribute('aria-expanded', 'false')
+    top = swipe(label, -10, -110)
+    page.wait_for_function('start => scrollY > start', arg=top, timeout=3000)
+    expect(menu).to_have_attribute('aria-expanded', 'false')
+    menu.tap()
+    other = page.locator('[data-mission-menu="m23"]')
+    other.tap()
+    expect(menu).to_have_attribute('aria-expanded', 'false')
+    expect(page.locator('[data-edit-day="m23"]')).to_be_visible()
+    other.press('Escape')
+    expect(other).to_be_focused()
+    expect(other).to_have_attribute('aria-expanded', 'false')
+    assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == before
+    mark.tap()
+    expect(mark).to_be_checked()
+    mark.tap()
+    expect(mark).not_to_be_checked()
+    session.detach()
+
+
+def check_mixed_input(page, tile):
+
+    tile.evaluate("""button => {
+        window.activations = 0;
+        button.addEventListener('click', () => window.activations++);
+    }""")
+    for count in range(1, 5):
+        tile.tap()
+        expect(tile).to_have_attribute('aria-expanded', 'true')
+        tile.tap()
+        expect(tile).to_have_attribute('aria-expanded', 'false')
+        page.keyboard.down('Space')
+        page.wait_for_timeout(180)
+        page.keyboard.up('Space')
+        expect(tile).to_have_attribute('aria-expanded', 'true')
+        tile.tap()
+        assert page.evaluate('activations') == count * 4
+    page.keyboard.down('Space')
+    page.keyboard.press('Tab')
+    page.keyboard.up('Space')
+    assert page.evaluate('activations') == 16
+
+
+def check(browser, url):
+    missions = [{'k': f'm{i}', 'ru': f'Миссия {i}', 'pts': 2} for i in range(24)]
+    missions[-1].update(qty=True, base=5, step=5, max=0, u='мин')
+    with journal(browser, url, days={TODAY: {'missions': missions}}, touch=True) as page:
+        tab(page, 'jour')
+        check_touch_surface(page)
+        check_mission_swipes(page)
+        tile = page.locator('[data-stat="screen"]')
+        tile.tap()
+        expect(tile).to_have_attribute('aria-expanded', 'true')
+        tile.tap()
+        expect(tile).to_have_attribute('aria-expanded', 'false')
+        expect(tile).to_have_css('box-shadow', 'none')
+        tile.focus()
+        page.keyboard.down('Space')
+        try:
+            assert 0 < float(tile.evaluate('el => getComputedStyle(el).opacity')) < 1
+            expect(page.locator('.hero')).to_have_css('opacity', '1')
+        finally:
+            page.keyboard.up('Space')
+        expect(tile).to_have_css('opacity', '1')
+        expect(tile).to_have_attribute('aria-expanded', 'true')
+        tile.tap()
+        check_mixed_input(page, tile)
+        zero = page.locator('[data-score-day="m23"]')
+        expect(zero).to_have_text('0')
+
+        for target in (zero, zero.locator('xpath=ancestor::div[contains(@class,"quantity-row")]')):
+            assert target.evaluate("el => getComputedStyle(el).webkitTapHighlightColor") == 'rgba(0, 0, 0, 0)'
+        zero.tap()
+        check_touch_surface(page)
+        expect(page.locator('#@ui_cdabd55cbfa8e752fdc8')).to_have_value('2')
+        page.locator('#@ui_7d47f3a9e0d78e81dce2').tap()
+        expect(zero).to_be_focused()
+        badge = page.locator('[data-score-day="m15"]')
+        badge.evaluate("el => el.scrollIntoView({block:'center'})")
+        baseline = page.evaluate('scrollY')
+        assert baseline > 600
+        for reduce in ('no-preference', 'reduce'):
+            page.emulate_media(reduced_motion=reduce)
+            badge.tap()
+            expect(page.locator('#@ui_d326640c686bf5772c83')).to_be_focused()
+            overlay = page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')
+            assert page.locator('#@ui_f2ee79028583b7e7fedb').evaluate('el => el.inert')
+            assert page.evaluate('scrollY') == baseline
+            assert page.locator('html').evaluate("el => getComputedStyle(el).overflowY") == 'hidden'
+            transition = overlay.evaluate("el => getComputedStyle(el).transitionDuration")
+            assert (transition == '0s') == (reduce == 'reduce'), transition
+            page.locator('#@ui_cdabd55cbfa8e752fdc8').locator('..').locator('[data-step="1"]').tap()
+            page.locator('#@ui_db66f042abdb59cd33e8').tap()
+            expect(overlay).to_be_hidden()
+            expect(badge).to_be_focused()
+            assert not page.locator('#@ui_f2ee79028583b7e7fedb').evaluate('el => el.inert')
+            assert abs(page.evaluate('scrollY') - baseline) <= 1
+        expect(badge).to_have_text('+4')
+        badge.press('Enter')
+        expect(page.locator('#@ui_cdabd55cbfa8e752fdc8')).to_be_focused()
+        page.keyboard.press('Escape')
+        expect(badge).to_be_focused()
+        assert badge.evaluate("el => el.matches(':focus-visible') && getComputedStyle(el).outlineStyle !== 'none'")
+        inc = page.locator('[data-qk="m23"]').locator('..').locator('[data-step="5"]')
+        inc.evaluate('el => window.originalButton = el')
+        for _ in range(3):
+            inc.tap()
+        expect(page.locator('[data-qk="m23"]')).to_have_value('15')
+        assert inc.evaluate('el => el === window.originalButton')
+        mark = page.locator('[data-k="m12"]')
+        mark.evaluate('el => window.originalCheck = el')
+        mark.tap()
+        expect(mark).to_be_checked()
+        assert mark.evaluate('el => el === window.originalCheck')
+
+        tab(page, 'calendrier')
+        check_touch_surface(page)
+        cell = page.locator('[data-cd="2026-12-09"]')
+        cell.evaluate('el => window.originalCell = el')
+        cell.tap()
+        expect(cell).to_have_attribute('aria-pressed','true')
+        assert cell.evaluate('el => el === window.originalCell')
+        page.locator('#@ui_c5cd76425e5654ab4450').fill('Событие')
+        expect(page.locator('#@ui_c5cd76425e5654ab4450')).to_be_focused()
+
+        tab(page, 'notes')
+        check_touch_surface(page)
+        page.locator('#@ui_22b29cdcd3d942bf7f09').fill('12')
+        page.locator('[data-gs="1"]').tap()
+        expect(page.locator('#@ui_22b29cdcd3d942bf7f09')).to_have_value('13')
+
+        tab(page, 'reglages')
+        school = page.locator('[data-school-dow="1"]')
+        school.locator('xpath=ancestor::details').locator('summary').tap()
+        check_touch_surface(page)
+        school.evaluate('el => window.originalDay = el')
+        initial = school.get_attribute('aria-pressed')
+        school.tap()
+        assert school.get_attribute('aria-pressed') != initial
+        assert school.evaluate('el => el === window.originalDay')
+        school.tap()
+        expect(school).to_have_attribute('aria-pressed',initial)
+
+
+def check_keyboard_resize(browser, url):
+    with journal(browser, url, touch=True) as page:
+        tab(page, 'jour')
+        field = page.locator('#@ui_33bfa2a2c55ac2fee2d2')
+        field.evaluate("el=>el.scrollIntoView({block:'center'})")
+        field.tap()
+        page.evaluate("""() => {
+            window.firstResize = new Promise(resolve => {
+                visualViewport.addEventListener('resize', () => {
+                    const field = document.activeElement;
+                    const box = field.getBoundingClientRect();
+                    resolve([field.id, box.top, box.bottom, visualViewport.height]);
+                }, {once:true});
+                setTimeout(() => resolve(['timeout', 0, 0, 0]), 2000);
+            });
+        }""")
+        page.set_viewport_size(dict(width=page.viewport_size['width'], height=336))
+        name, top, bottom, height = page.evaluate('firstResize')
+        assert name == 'dnote' and 0 <= top < bottom <= height, (name, top, bottom, height)
+
+
+if __name__ == '__main__':
+    directory = sys.argv[1] if len(sys.argv)>1 else 'www'
+    with ThreadingHTTPServer(('127.0.0.1',0),partial(QuietHandler,directory=directory)) as server:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        with sync_playwright() as pw, pw.chromium.launch(executable_path=os.getenv('CHROMIUM_PATH')) as browser:
+            check_keyboard_resize(browser, f'http://127.0.0.1:{server.server_port}')
+            check(browser, f'http://127.0.0.1:{server.server_port}')
+    print('PASS stable scroll, dialog focus, reduced motion and repeated daily taps')
