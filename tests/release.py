@@ -119,25 +119,26 @@ def launch(errors):
     print("Launch ms", elapsed[1], "PSS KiB", pss[1], "controls", len(buttons), flush=True)
 
 
-with tempfile.TemporaryDirectory() as work:
-    os.chdir(work)
-    verify()
-    if sys.argv[1:] == ["verify"]:
-        sys.exit(0)
-    require(os.getenv("RUNNER_ENVIRONMENT") == "github-hosted" and
-            shell("getprop", "ro.kernel.qemu") == "1", "Disposable emulator required")
-    print("Guest RAM KiB", shell("cat", "/proc/meminfo").split()[1], flush=True)
-    shell("wm", "size", os.environ["SIZE"])
-    shell("wm", "density", os.environ["DENSITY"])
-    shell("input", "keyevent", "82")
-    errors = []
-    run("adb", "install", "old.apk")
-    launch(errors)
-    run("adb", "install", "-r", "new.apk")
-    launch(errors)
-    shell("cmd", "uimode", "night", "yes")
-    launch(errors)
-    shell("settings", "put", "system", "font_scale", "1.3")
-    launch(errors)
-    require(PACKAGE.encode() not in run("adb", "logcat", "-b", "crash", "-d"), "App crash")
-    require(not errors, ", ".join(errors))
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as work:
+        os.chdir(work)
+        verify()
+        if sys.argv[1:] == ["verify"]:
+            sys.exit(0)
+        require(os.getenv("RUNNER_ENVIRONMENT") == "github-hosted" and
+                shell("getprop", "ro.kernel.qemu") == "1", "Disposable emulator required")
+        print("Guest RAM KiB", shell("cat", "/proc/meminfo").split()[1], flush=True)
+        shell("wm", "size", os.environ["SIZE"])
+        shell("wm", "density", os.environ["DENSITY"])
+        shell("input", "keyevent", "82")
+        errors = []
+        run("adb", "install", "old.apk")
+        launch(errors)
+        run("adb", "install", "-r", "new.apk")
+        launch(errors)
+        shell("cmd", "uimode", "night", "yes")
+        launch(errors)
+        shell("settings", "put", "system", "font_scale", "1.3")
+        launch(errors)
+        require(PACKAGE.encode() not in run("adb", "logcat", "-b", "crash", "-d"), "App crash")
+        require(not errors, ", ".join(errors))

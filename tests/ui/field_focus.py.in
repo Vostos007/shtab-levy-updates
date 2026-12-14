@@ -1,0 +1,141 @@
+"""Check each editable field with a short viewport and a real touch event."""
+
+import os
+import sys
+import threading
+from datetime import datetime, timezone
+from functools import partial
+from http.server import ThreadingHTTPServer
+
+from support import QuietHandler, planner, ready, tab
+from playwright.sync_api import sync_playwright
+
+
+def exercise(browser, url, lang, w):
+    p = browser.new_page(
+        locale=lang, viewport={"width": w, "height": 844}, has_touch=True
+    )
+    p.clock.set_fixed_time(datetime(2026, 12, 12, 12, tzinfo=timezone.utc))
+    p.goto(url)
+    ready(p)
+    p.set_default_timeout(3700)
+    failed = []
+    counts = {}
+
+    def resize_keyboard(height):
+
+
+        p.evaluate("""() => {
+          window.keyboardResize = new Promise(resolve => {
+            visualViewport.addEventListener('resize', () => resolve(visualViewport.height), {once:true});
+            setTimeout(() => resolve(null), 2000);
+          });
+        }""")
+        p.set_viewport_size({"width": w, "height": height})
+        assert p.evaluate("window.keyboardResize") == height
+
+    def scan(root):
+        p.wait_for_timeout(170)
+        p.locator(
+            root
+            + " :is(input[type=number],input[type=text],input[type=search],input:not([type]),textarea):visible"
+        ).first.focus()
+        p.set_viewport_size({"width": w, "height": 372})
+        fields = p.locator(
+            root
+            + " :is(input[type=number],input[type=text],input[type=search],input:not([type]),textarea):visible:enabled"
+        )
+        bad = []
+        counts[root] = fields.count()
+        assert counts[root] > 0, root
+        for f in fields.all():
+            f.evaluate("f=>f.scrollIntoView({block:'center'})")
+            f.tap()
+            result = f.evaluate("""async f=>{
+              await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+              const b=f.getBoundingClientRect();
+              const ok=document.activeElement===f&&[b.top+6,b.bottom-6].every(y=>document.elementFromPoint(b.left+b.width/2,y)===f);
+              return ok?null:[f.id,JSON.stringify(f.dataset),b.top,b.bottom,document.activeElement.id]
+            }""")
+            if result:
+                bad.append(result)
+
+        p.evaluate("document.activeElement.blur()")
+        p.set_viewport_size({"width": w, "height": 844})
+        p.wait_for_timeout(100)
+        for f in fields.all():
+            before = f.evaluate("""async f=>{
+              f.scrollIntoView({block:'center'});
+              await new Promise(requestAnimationFrame);
+              return f.getBoundingClientRect().top;
+            }""")
+            f.tap()
+            resize_keyboard(336)
+            visible = f.evaluate("""async f=>{
+              await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+              const b=f.getBoundingClientRect();
+              return document.activeElement===f && [b.top+2,b.bottom-2].every(
+                y=>document.elementFromPoint(b.left+b.width/2,y)===f);
+            }""")
+            f.evaluate("f=>f.blur()")
+            resize_keyboard(844)
+            after = f.evaluate("""async f=>{
+              await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));
+              return f.getBoundingClientRect().top;
+            }""")
+            if not visible or abs(after-before)>2:
+                bad.append([f.get_attribute("id"),visible,before,after])
+        print(lang, root, fields.count(), bad[:8], len(bad), flush=True)
+        p.set_viewport_size({"width": w, "height": 844})
+        p.wait_for_timeout(100)
+        failed.extend(bad)
+
+    p.locator("#@ui_10910087de24bfcabe85").tap()
+    scan("#@ui_669965d6f3a94a44021a")
+    p.locator("#@ui_58279a4c1c1d7031de16").tap()
+    p.locator("#@ui_6369260e83233ce4b24e").tap()
+    p.locator("#@ui_6957da9e34ba39639989").select_option("custom")
+    p.locator("#@ui_6e6fc1ac36095646bb8a").select_option("custom")
+    scan("#@ui_e847beb725567932c2f5")
+    p.locator("#@ui_215ad621e14c16f967a6").tap()
+    p.locator("#@ui_f448d5f3f65d3033a0d5").tap()
+    scan("#@ui_189b371de5e6e4cef910")
+    p.locator("#@ui_60ad495caefa424a1eca").tap()
+    p.locator("#@ui_4ee7695c43a3c829d43a").tap()
+    planner(p)
+    scan("#@ui_f2ee79028583b7e7fedb")
+    p.locator("#@ui_0fdb53fdc03390b555ac").tap()
+    p.locator("[data-mission-menu=piano]").tap()
+    p.locator("[data-edit-day=piano]").tap()
+    scan("#@ui_5e1c26b2f7c5b8ae6e0b")
+    p.locator("#@ui_7d47f3a9e0d78e81dce2").tap()
+    tab(p, "notes")
+    p.locator("#@ui_8440847c0992f66db731").select_option("custom")
+    scan("#@ui_e89bf9613f97cad435df")
+    tab(p, "calendrier")
+    p.locator("#@ui_d27b8c2e1cf51d1e36ee summary").tap()
+    scan("#@ui_4c039af27430993333dd")
+    tab(p, "reglages")
+    p.locator("#@ui_3de522d5ced263d7de8d.on details[data-g] summary").first.wait_for()
+    p.locator("#@ui_3de522d5ced263d7de8d details").evaluate_all("ds=>ds.forEach(d=>d.open=true)")
+    scan("#@ui_3de522d5ced263d7de8d")
+    p.close()
+    assert not failed, failed[:3]
+    assert (
+        len(counts) == 8 and counts["#@ui_3de522d5ced263d7de8d"] >= 59 and sum(counts.values()) >= 81
+    ), counts
+    print("PASS", lang, sum(counts.values()), "editable fields reached by touch")
+
+
+if __name__ == "__main__":
+    folder = sys.argv[1] if len(sys.argv) > 1 else "www"
+    with ThreadingHTTPServer(
+        ("127.0.0.1", 0), partial(QuietHandler, directory=folder)
+    ) as srv:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        with (
+            sync_playwright() as pw,
+            pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH")) as browser,
+        ):
+            for lang, w in [("ru", 390), ("fr", 320), ("en", 412)]:
+                exercise(browser, f"http://127.0.0.1:{srv.server_port}", lang, w)
