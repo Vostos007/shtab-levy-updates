@@ -1,0 +1,27 @@
+({issues,visible,rect,near,report,midY}) => {
+  for (const selector of ['#@ui_84fd9bac333ad7915434','#@ui_c6c1c9a9c8543f1e4cd9','.date-pick','#@ui_b2389c253335a79052ac','#@ui_126912a56378add0c9bf']) {
+    const el=document.querySelector(selector);
+    if (el?.closest('#@ui_7ae4495c83dd7323b71c.family-only .daily-log')) {
+      if (visible(el)) issues.add(selector+' exposed in family view');
+    } else if (!el || (el.closest('.view.on') && (!visible(el) || !el.querySelector('svg')?.checkVisibility()))) {
+      issues.add(selector+' missing navigation icon');
+    }
+  }
+  for (const group of document.querySelectorAll('.daynav,.stp,.mission-week')) {
+    if (!visible(group)) continue;
+    const controls=[...group.children].filter(c=>visible(c)&&!c.matches('#@ui_358784a42077a40f61bb'));
+    if (!controls.length) continue;
+    const columns=group.matches('.mission-week') ? getComputedStyle(group).gridTemplateColumns.split(' ').length : controls.length;
+    for (const [i,child] of controls.entries()) {
+      const ref=rect(controls[i-i%columns]);
+      const b=rect(child);
+      near(child,midY(b),midY(ref),'toolbar y');
+      if (group.matches('.daynav') && !child.matches('h2')) {
+        near(child,b.width,b.height,'square');
+        near(child,b.width,ref.width,'button width');
+        if (Math.min(b.width,b.height)<48) report(child,'tap area below 48px');
+        if (child.matches('button') && !child.getAttribute('aria-label')) report(child,'missing label');
+      }
+    }
+  }
+}

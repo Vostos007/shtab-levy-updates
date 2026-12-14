@@ -1,0 +1,83 @@
+"""Audit component colour ownership and computed styles in packaged WebView assets."""
+import os
+import re
+import sys
+import threading
+from functools import partial
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+from support import QuietHandler, journal
+
+
+def audit(directory):
+    html = (directory / "index.html").read_text()
+    css = html.split("<style>", 1)[1].split("</style>", 1)[0]
+
+    components = css[css.index(".appearance-loading"):]
+    literal = r"#[a-f0-9]{3,8}\b|\b(?:white|black)\b(?!-)|\b(?:rgba?|hsla?)\("
+    for line in components.splitlines():
+        assert not re.search(literal, line, re.I), line
+    markup = re.sub(r'<svg class="mountains".*?</svg>|<template id="scene\d+">.*?</template>', '', html, flags=re.S)
+    for source in [markup, *(f.read_text() for f in directory.glob("*.js") if not f.name.startswith("cordova"))]:
+        assert not re.search(r'(?:fill|stroke|color|background)\s*[:=]\s*["\x27]?(?:' + literal + ')', source.replace(css, ''), re.I)
+
+
+def check(browser, url):
+    with journal(browser, url) as page:
+        page.emulate_media(reduced_motion="reduce")
+        errors = page.evaluate("""() => {
+          const root=document.documentElement;
+          const errors=[];
+          const probe=document.createElement('span');
+          const pin=document.createElement('dialog');
+          pin.className='pinPanel';
+          document.body.append(probe,pin);
+          const palettes=[...document.querySelectorAll('input[name=palette]')].map(e=>e.value);
+          const expected=['forest','pinky','ocean','lilac',...@ui_de2fc1eae78da740c9e5.catalog.map(c=>c.palette)];
+          if(palettes.length!==expected.length || expected.some(k=>!palettes.includes(k)))throw Error('Missing palette controls');
+          const token=name=>{
+            probe.style.color='var(--'+name+')';
+            return getComputedStyle(probe).color;
+          };
+          function check(selector,property,name,pseudo){
+            const node=document.querySelector(selector);
+            const actual=getComputedStyle(node,pseudo)[property];
+            if(actual!==token(name))errors.push([root.dataset.palette,root.dataset.theme,selector,property,actual,token(name)]);
+          }
+          for(const palette of palettes)for(const mode of ['light','dark']){
+            Object.assign(root.dataset,{palette,theme:mode});
+            for(const selector of ['#@ui_669965d6f3a94a44021a','#@ui_5598fe046ad26d6dc116','#@ui_e847beb725567932c2f5','.pinPanel']){
+              check(selector,'backgroundColor','card');
+              check(selector,'color','ink');
+            }
+            for(const selector of ['.modal','#@ui_36ee05e6e3eab1f776f7','#@ui_32cace872c63e8266abb','#@ui_33bfa2a2c55ac2fee2d2','#@ui_7bca7a5347a846fdd1d7','#@ui_5a2571520c6265968af1']){
+              check(selector,'backgroundColor','bg');
+              check(selector,'color','ink');
+            }
+            check('#@ui_33bfa2a2c55ac2fee2d2','color','mut','::placeholder');
+            check('#@ui_36ee05e6e3eab1f776f7','caretColor','blue');
+            check('#@ui_f2c741d9444cd96e25a7','accentColor','blue');
+            check('#@ui_10910087de24bfcabe85 svg','stroke','blue');
+            check('.nav a:not(.on) svg','stroke','blue');
+            check('#@ui_641ddd684bc7388c608a','backgroundColor','fill-colour');
+            check('#@ui_641ddd684bc7388c608a','color','on-fill');
+            check('#@ui_5e1c26b2f7c5b8ae6e0b','backgroundColor','scrim');
+            check('#@ui_669965d6f3a94a44021a','backgroundColor','scrim','::backdrop');
+            check('.pinPanel','backgroundColor','bg','::backdrop');
+            if(Object.values(nativeColours()).some(c=>!Number.isInteger(c)||c>=0))throw Error('Invalid Android colour');
+          }
+          return errors;
+        }""")
+        assert not errors, errors[:6]
+
+
+if __name__ == "__main__":
+    directory = Path(sys.argv[1] if len(sys.argv)>1 else "www")
+    audit(directory)
+    with ThreadingHTTPServer(("127.0.0.1",0),partial(QuietHandler,directory=str(directory))) as server:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        with sync_playwright() as pw, pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH")) as browser:
+            check(browser, f"http://127.0.0.1:{server.server_port}")
+    print("PASS theme tokens, dialogs, controls and icons across both modes")

@@ -1,0 +1,133 @@
+"""Language, independent journals and retryable feedback in isolated WebViews."""
+import os
+import sys
+import threading
+from functools import partial
+from http.server import ThreadingHTTPServer
+
+from playwright.sync_api import expect, sync_playwright
+from support import QuietHandler, enable_play, ready, tab
+
+
+def check(browser, url):
+    for locale, lang, name in [('ru-RU','ru','Настройки'), ('de-DE','ru','Настройки'),
+                               ('en-CA','en','Settings'), ('fr-CA','fr','Réglages')]:
+        page = browser.new_page(locale=locale, viewport={'width':320,'height':720})
+        page.goto(url)
+        ready(page)
+        enable_play(page)
+        expect(page.locator('html')).to_have_attribute('lang', lang)
+        expect(page).to_have_title('PinkyDo')
+        expect(page.locator('#@ui_7ae4495c83dd7323b71c h1')).to_have_text('PinkyDo')
+        for view in ['jour', 'calendrier', 'notes', 'reglages']:
+            tab(page, view)
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+        expect(page.locator('#@ui_93e7f12aac88ae0fdb58')).to_have_text(name)
+        expect(page.locator('#@ui_a4ef304ba42a200bafd7')).to_have_value('system')
+        if lang != 'ru':
+            assert not page.evaluate("""() => [...document.querySelectorAll('body *:not(script)')]
+              .flatMap(el => [el.getAttribute('aria-label'),el.placeholder,
+                ...[...el.childNodes].filter(n => n.nodeType===3).map(n=>n.data)])
+              .some(s => s && s.trim() !== 'Русский' && /[а-яё]/i.test(s))""")
+        page.close()
+    print('PASS regional languages, fallback and all four mobile views')
+
+    page = browser.new_page(locale='fr-FR', viewport={'width':390,'height':844})
+    page.set_default_timeout(6000)
+    page.add_init_script("""window.sent=[];
+      window.Capacitor = {isNativePlatform:()=>true,Plugins:{JournalFiles:{},
+        CapacitorHttp:{post:async ({data})=>{
+          sent.push(data);
+          if(sent.length===1) throw Error("offline");
+          return {status:202,data:{accepted:data.id}};
+        }}}}""")
+    page.goto(url)
+    ready(page)
+    enable_play(page)
+    def snapshot():
+        return page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot({withHistory:true})')
+    def switch(selector, value=None):
+        with page.expect_navigation():
+            if value is None:
+                page.locator(selector).click()
+            else:
+                page.locator(selector).select_option(value)
+        ready(page)
+
+    page.locator('#@ui_0fdb53fdc03390b555ac').click()
+    page.locator('#@ui_b8a32d22b68d89af013d').fill('Lire un livre')
+    page.locator('#@ui_73532fc9b73d17319c6d').click()
+    expect(page.locator('#@ui_d5519d3c29a3b2a29be7')).to_contain_text('Lire un livre')
+    page.locator('#@ui_0fdb53fdc03390b555ac').click()
+    page.locator('#@ui_b8a32d22b68d89af013d').fill('Календарь')
+    page.locator('#@ui_73532fc9b73d17319c6d').click()
+    expect(page.locator('#@ui_d5519d3c29a3b2a29be7')).to_contain_text('Календарь')
+    before = snapshot()
+    assert any(item['k']=='lecture' and item['ru']=='Чтение (книга)'
+               for record in before['days'].values() for item in record['missions'])
+    assert page.evaluate("@ui_6ba0bdeccb426d7b2ccb.database") == "@ui_d0cfd6ca05141f1982c6"
+    tab(page,'reglages')
+    switch('#@ui_a4ef304ba42a200bafd7','en')
+    expect(page.locator('#@ui_93e7f12aac88ae0fdb58')).to_have_text('Settings')
+    tab(page,'jour')
+    expect(page.locator('#@ui_d5519d3c29a3b2a29be7')).to_contain_text('Read a book')
+    expect(page.locator('#@ui_d5519d3c29a3b2a29be7')).to_contain_text('Календарь')
+    assert snapshot() == before
+
+    tab(page,'reglages')
+    page.locator('#@ui_d52fd337f01644a0d206 summary').click()
+    page.locator('#@ui_5a2571520c6265968af1').fill('Test A')
+    switch('#@ui_21f83dbe62f6f9675734')
+    assert snapshot() == before
+    page.locator('#@ui_d52fd337f01644a0d206 summary').click()
+    page.locator('#@ui_5a2571520c6265968af1').fill('Test B')
+    switch('#@ui_0b9d87829f72f4bb8851')
+    other = page.evaluate('@ui_6ba0bdeccb426d7b2ccb.id')
+    assert other and not snapshot()['days'] and not snapshot().get('missionHistory')
+    tab(page,'jour')
+    expect(page.locator('#@ui_4b5af442229cf356a686')).to_be_hidden()
+    enable_play(page)
+    page.locator('#@ui_f839161355091fcd9e33').fill('14')
+    page.evaluate('@ui_43b7c75d56f02a885fd7.flush()')
+    second = snapshot()
+    assert len(second['days']) == 1
+    tab(page,'reglages')
+    page.locator('#@ui_d52fd337f01644a0d206 summary').click()
+    switch('#@ui_b62bc317ec4c29f7e612','')
+    assert snapshot()==before
+    page.locator('#@ui_d52fd337f01644a0d206 summary').click()
+    switch('#@ui_b62bc317ec4c29f7e612',other)
+    assert snapshot()==second
+    switch('#@ui_a4ef304ba42a200bafd7','system')
+    expect(page.locator('html')).to_have_attribute('lang','fr')
+    assert snapshot()==second
+    print('PASS stored IDs and custom names, original profile, independent history and edits')
+
+    page.locator('#@ui_59bda3f8ee98128d5435 summary').click()
+    field,send = page.locator('#@ui_36ee05e6e3eab1f776f7'), page.locator('#@ui_a13abbe839ecd3869b48')
+    expect(send).to_be_disabled()
+    field.fill('Test avec un accent é.')
+    send.click()
+    expect(page.locator('#@ui_8a924c27e7b70929088c')).to_contain_text('non confirmé')
+    expect(field).to_have_value('Test avec un accent é.')
+    page.locator('#@ui_a4ef304ba42a200bafd7').select_option('ru')
+    expect(page.locator('#@ui_a4ef304ba42a200bafd7')).to_have_value('system')
+    send.click()
+    expect(page.locator('#@ui_8a924c27e7b70929088c')).to_contain_text('Merci')
+    expect(field).to_have_value('')
+    first,retry = page.evaluate('sent')
+    assert first == retry and set(first)=={'id','message','lang','version'}
+    assert first['lang']=='fr' and first['message']=='Test avec un accent é.'
+    assert snapshot()==second
+    print('PASS explicit feedback only, retry with one receipt ID and no journal data')
+    page.close()
+
+
+if __name__ == '__main__':
+    directory = sys.argv[1] if len(sys.argv)>1 else 'www'
+    with ThreadingHTTPServer(('127.0.0.1',0),partial(QuietHandler,directory=directory)) as server:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        with sync_playwright() as runtime:
+            with runtime.chromium.launch(executable_path=os.getenv('CHROMIUM_PATH')) as browser:
+                check(browser,f'http://127.0.0.1:{server.server_port}')
+        server.shutdown()
