@@ -1,0 +1,83 @@
+import json
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from http.server import SimpleHTTPRequestHandler
+from playwright.sync_api import expect
+
+class QuietHandler(SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+TODAY = '2026-12-07'
+
+def tab(page, name):
+    page.locator(f'#@ui_abca4de9dd94d3ac2db9 a[data-v="{name}"]').click()
+
+def planner(page):
+    button = page.locator('#@ui_0fdb53fdc03390b555ac')
+    if button.get_attribute('aria-expanded') == 'false':
+        button.click()
+
+@contextmanager
+def journal(browser, url, *, settings=None, days=None, grades=None, events=None, native=False, touch=False, play=True):
+    ctx = browser.new_context(viewport={'width': 390, 'height': 844}, timezone_id='Europe/Paris', locale='ru-RU', has_touch=touch)
+    try:
+        page = ctx.new_page()
+        page.set_default_timeout(12000)
+        page.clock.set_fixed_time(datetime(2026, 12, 7, 12, tzinfo=timezone.utc))
+        if native:
+            page.add_init_script("window.installs=0; window.exports=0;\n                window.Capacitor={isNativePlatform:()=>true,Plugins:{\n                  AppUpdates:{check:async()=>({state:'ready',version:'9.0.0'}),install:async()=>window.installs++},\n                  JournalFiles:{save:async()=>window.exports++}}};")
+        page.goto(url)
+        ready(page)
+        if play:
+            enable_play(page)
+        if any((settings, days, grades, events)):
+            raw = dict(format='@ui_d0cfd6ca05141f1982c6', version=1, settings=settings, days=days or {}, grades=grades or {}, events=events or {})
+            tab(page, 'reglages')
+            page.locator('#@ui_00117aed39a9c7e1ef6f').set_input_files({'name': 'fixture.json', 'mimeType': 'application/json', 'buffer': json.dumps(raw).encode()})
+            page.get_by_role('button', name='Восстановить', exact=True).click()
+            expect(page.locator('#@ui_5f28a69aed306a9bea9a')).to_contain_text('Копия загружена')
+        yield page
+    finally:
+        ctx.close()
+
+def ready(page):
+    page.locator('#@ui_7ae4495c83dd7323b71c:not([inert])').wait_for()
+
+def enable_play(page):
+    page.locator('#@ui_4ee7695c43a3c829d43a').click()
+    expect(page.locator('#@ui_4b5af442229cf356a686')).to_be_visible()
+
+WISH = 'Научиться кататься на коньках'
+
+PROMISE = 'Вместе пойдём на каток'
+
+STEPS = ['Найти свои коньки', 'Потренироваться держать равновесие']
+
+def details(page):
+    panel = page.locator('#@ui_8d8654933dce9df40462')
+    if not panel.is_visible():
+        page.locator('#@ui_3b4a97494d30cbcfb571').click()
+    expect(panel).to_be_visible()
+
+def edit_fields(page, wish, promise, steps):
+    page.locator('#@ui_32cace872c63e8266abb').fill(wish)
+    page.locator('#@ui_6a7d0653a84c945d4ad6').fill(promise)
+    rows = page.locator('#@ui_1123692c38526f59b51b input[data-fg-step]')
+    while rows.count() < len(steps):
+        page.locator('#@ui_fca3603685483033a570').click()
+    while rows.count() > len(steps):
+        page.locator('#@ui_1123692c38526f59b51b button[data-fg-remove]').last.click()
+    for i, step in enumerate(steps):
+        rows.nth(i).fill(step)
+
+def add(page, wish=WISH, promise=PROMISE, steps=STEPS):
+    tab(page, 'jour')
+    page.locator('#@ui_f448d5f3f65d3033a0d5').click()
+    edit_fields(page, wish, promise, steps)
+    page.locator('#@ui_3e5c075d2b4b6c9ec482').click()
+    expect(page.locator('#@ui_189b371de5e6e4cef910')).to_be_hidden()
+    details(page)
+
+def snap(p):
+    return p.evaluate('@ui_43b7c75d56f02a885fd7.snapshot({withHistory:true})')
