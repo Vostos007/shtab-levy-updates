@@ -1,0 +1,44 @@
+name: Published interface
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/ui.yml'
+      - 'tests/ui/**'
+      - 'tests/ui_check.py'
+      - 'tests/ui-requirements.txt'
+      - 'tests/release.py'
+      - 'web/geometry.js'
+permissions: {}
+jobs:
+  interface:
+    if: github.repository == 'Vostos007/shtab-levy-updates' && !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    env:
+      TZ: Europe/Paris
+    timeout-minutes: 18
+    steps:
+      - name: Fetch public tests only
+        run: |
+          git init -q
+          git fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git checkout FETCH_HEAD -- tests/ui tests/ui_check.py tests/ui-requirements.txt tests/release.py web/geometry.js
+      - name: Resolve release metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/releases?per_page=20" > "$RUNNER_TEMP/releases.json"
+      - name: Install pinned browser driver
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0" >/dev/null
+          python3.12 -m venv "$RUNNER_TEMP/ui"
+          "$RUNNER_TEMP/ui/bin/pip" install --only-binary=:all: --require-hashes -r tests/ui-requirements.txt
+          echo "CHROMIUM_PATH=$(command -v google-chrome)" >> "$GITHUB_ENV"
+      - name: Test signed application
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          test -x "$CHROMIUM_PATH"
+          "$RUNNER_TEMP/ui/bin/python" tests/ui_check.py
