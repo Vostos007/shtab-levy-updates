@@ -1,0 +1,115 @@
+name: Published Android checks
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+  push:
+    paths: ['tests/release.py', '.github/workflows/release.yml']
+permissions: {}
+jobs:
+  android:
+    if: github.repository == 'Vostos007/shtab-levy-updates' && !github.event.release.prerelease
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {api: 30, size: 720x1280, density: 320}
+          - {api: 34, size: 1080x2340, density: 420}
+          - {api: 35, size: 1440x2560, density: 480}
+    steps:
+      - name: Fetch public test revision without credentials
+        run: |
+          git init -q
+          git fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          git show FETCH_HEAD:tests/release.py > release.py
+      - name: Resolve public release metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/releases?per_page=20" > "$RUNNER_TEMP/releases.json"
+      - name: Start isolated Android
+        env:
+          API: ${{ matrix.api }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libpulse0 libxcb-cursor0 libgl1 libxkbcommon0
+          sudo chown "$USER" /dev/kvm
+          image="system-images;android-$API;google_apis;x86_64"
+          tools="$ANDROID_HOME/cmdline-tools/latest/bin"
+          install_sdk() {
+            "$tools/sdkmanager" "build-tools;36.0.0" platform-tools emulator "$1" >/dev/null
+          }
+
+          export ANDROID_USER_HOME="$RUNNER_TEMP/android"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          boot() {
+            local name=$1 image_id=$2 port=$3 pid start
+            install_sdk "$image_id" || { sleep 5; install_sdk "$image_id"; }
+            adb start-server
+            start=$SECONDS
+            export ANDROID_SERIAL="emulator-$port"
+            echo no | "$tools/avdmanager" create avd -n "$name" -d pixel_2 -k "$image_id"
+            test -s "$ANDROID_AVD_HOME/$name.ini"
+            "$ANDROID_HOME/emulator/emulator" -avd "$name" -port "$port" -memory 3072 \
+              -no-window -no-audio -no-snapshot -no-boot-anim -gpu swiftshader_indirect \
+              -camera-back none >"$RUNNER_TEMP/$name.log" 2>&1 &
+            pid=$!
+            until [[ $(adb shell getprop sys.boot_completed 2>/dev/null) == 1* ]]; do
+              if ! kill -0 "$pid" || (( SECONDS - start >= 360 )); then
+                tail -30 "$RUNNER_TEMP/$name.log"
+                exit 1
+              fi
+              sleep 3
+            done
+            echo "Booted $name; waiting for package manager"
+            timeout 90 adb wait-for-device
+            until [[ $(adb shell pm path android 2>/dev/null) == package:* ]]; do
+              (( SECONDS - start < 420 )) || exit 1
+              sleep 2
+            done
+            df -h "$RUNNER_TEMP"
+            adb shell cmd connectivity airplane-mode enable
+            adb shell svc wifi disable
+            adb shell input keyevent 82
+          }
+          # API 30 ships WebView 91. Update only the browser on the disposable
+          # device using the SDK's signed provider, without sharing APK files.
+          if [[ $API == 30 ]]; then
+            provider="system-images;android-35;google_apis;x86_64"
+            boot provider "$provider" 5556
+            lib=$(adb shell dumpsys package com.google.android.webview | awk '/TrichromeLibrary.apk/{print $1; exit}')
+            web=$(adb shell pm path com.google.android.webview | cut -d: -f2)
+            test -n "$lib" && test -n "$web"
+            fetch_package() {
+              echo "Reading SDK provider $2"
+              timeout 90 adb wait-for-device
+              adb pull "$1" "$RUNNER_TEMP/$2.apk" || return 1
+              "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$RUNNER_TEMP/$2.apk"
+            }
+            fetch_package "$lib" lib || { sleep 5; fetch_package "$lib" lib; }
+            fetch_package "$web" web || { sleep 5; fetch_package "$web" web; }
+            echo "Closing provider"
+            adb emu kill
+            timeout 60 adb wait-for-disconnect
+            "$tools/avdmanager" delete avd -n provider
+            "$tools/sdkmanager" --uninstall "$provider" >/dev/null
+          fi
+          boot test "$image" 5554
+          echo "ANDROID_SERIAL=$ANDROID_SERIAL" >> "$GITHUB_ENV"
+          test "$(adb shell getprop ro.build.version.sdk)" = "$API"
+          adb shell dumpsys webviewupdate | head -5
+          if [[ $API == 30 ]]; then
+            adb install "$RUNNER_TEMP/lib.apk"
+            adb install -r "$RUNNER_TEMP/web.apk"
+            adb shell dumpsys webviewupdate | head -5
+          fi
+      - name: Verify downloads, signature, upgrade and display
+        env:
+          SIZE: ${{ matrix.size }}
+          DENSITY: ${{ matrix.density }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: python3 release.py
