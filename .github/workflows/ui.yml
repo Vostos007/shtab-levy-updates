@@ -5,6 +5,7 @@ on:
   workflow_dispatch:
   push:
     paths:
+      - '.github/workflows/audit.yml'
       - '.github/workflows/ui.yml'
       - 'tests/ui/**'
       - 'tests/ui_check.py'

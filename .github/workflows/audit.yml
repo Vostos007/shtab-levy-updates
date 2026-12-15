@@ -17,15 +17,21 @@ jobs:
           RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
           python3 - <<'PY'
-          import json, os, re, subprocess, time
+          import io, json, os, re, subprocess, time, zipfile
           run = int(os.environ["RUN_ID"])
           root = "repos/" + os.environ["GITHUB_REPOSITORY"] + "/actions/"
           def read(path):
               for delay in (0, 5, 15, 30):
                   time.sleep(delay)
-                  result = subprocess.run(["gh", "api", root + path], capture_output=True, timeout=30)
-                  if result.returncode == 0 and result.stdout:
-                      return result.stdout
+                  result = subprocess.run([
+                      "curl", "-q", "--silent", "--location", "--proto", "=https",
+                      "--max-time", "40", "--fail", "--write-out", "%{http_code}",
+                      "--header", "Authorization: Bearer " + os.environ["GH_TOKEN"],
+                      "https://api.github.com/" + root + path
+                  ], capture_output=True)
+                  if result.returncode == 0 and len(result.stdout) > 3:
+                      return result.stdout[:-3]
+                  print("Audit request failed", path, result.returncode, result.stdout[-3:].decode("ascii", "replace") if result.stdout[-3:].isdigit() else "unknown")
               raise SystemExit("Unable to audit all logs")
           base = f"runs/{run}/"
           if json.loads(read(base+"artifacts"))["total_count"]:
@@ -34,11 +40,19 @@ jobs:
           if not jobs["jobs"] or len(jobs["jobs"]) != jobs["total_count"]:
               raise SystemExit("Incomplete job list")
           forbidden = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----|github_pat_[A-Za-z0-9_]{40,}|gh[pousr]_[A-Za-z0-9]{30,}|/Users/(?!runner/)[^/\s]+/|<hierarchy rotation=|data:image/[^;]+;base64,[A-Za-z0-9+/]{80,}|Authorization:\s*Bearer\s+[A-Za-z0-9_.-]{16,}", re.I)
-          for job in jobs["jobs"]:
-              if job["status"] != "completed" or job["conclusion"] == "skipped":
-                  continue
-              log = read(f"jobs/{int(job['id'])}/logs")
-              if forbidden.search(log):
-                  raise SystemExit("Potential sensitive output. Review the source run privately.")
+          expected = sorted(j["name"] for j in jobs["jobs"] if j["conclusion"] != "skipped")
+          with zipfile.ZipFile(io.BytesIO(read(base+"logs"))) as logs:
+              seen = []
+              for item in logs.infolist():
+                  match = re.fullmatch(r"[0-9]+_(.+)\.txt", item.filename)
+                  if not match:
+                      continue
+                  if not 0 < item.file_size <= 16 * 1024 * 1024:
+                      raise SystemExit("Unexpected log size")
+                  if forbidden.search(logs.read(item)):
+                      raise SystemExit("Potential sensitive output. Review the source run privately.")
+                  seen.append(match[1])
+              if not expected or sorted(seen) != expected:
+                  raise SystemExit("Incomplete log archive")
           print("Public output checked", run)
           PY

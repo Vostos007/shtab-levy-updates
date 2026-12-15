@@ -4,7 +4,7 @@ on:
     types: [published]
   workflow_dispatch:
   push:
-    paths: ['tests/release.py', '.github/workflows/release.yml']
+    paths: ['.github/workflows/audit.yml', 'tests/release.py', '.github/workflows/release.yml']
 permissions: {}
 concurrency:
   group: release-${{ github.event_name }}-${{ github.ref }}
