@@ -6,6 +6,9 @@ on:
   push:
     paths: ['tests/release.py', '.github/workflows/release.yml']
 permissions: {}
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}
 jobs:
   android:
     if: github.repository == 'Vostos007/shtab-levy-updates' && !github.event.release.prerelease

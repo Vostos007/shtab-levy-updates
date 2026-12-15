@@ -1,0 +1,112 @@
+import json, os, re, sys, threading
+from copy import deepcopy
+from datetime import datetime, timezone
+from functools import partial
+from http.server import ThreadingHTTPServer
+from playwright.sync_api import expect, sync_playwright
+from alignment import SCAN
+from support import (QuietHandler, TODAY, day, day_options, export, journal,
+    mission_menu, ready, tab, add, restore, details, edit_fields, WISH, PROMISE,
+    STEPS, name_child, pick, navigate)
+SHARED = ('settings', 'days', 'grades', 'events')
+
+def snap(page):
+    return page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+
+def first_agreement(browser, url):
+    with journal(browser, url, touch=True) as page:
+        start = page.locator('#@ui_f448d5f3f65d3033a0d5')
+        expect(page.locator('#@ui_0fdb53fdc03390b555ac')).to_be_in_viewport(ratio=1)
+        assert page.locator('#@ui_0fdb53fdc03390b555ac').bounding_box()['y'] < start.bounding_box()['y']
+        tab(page, 'reglages')
+        page.locator('#@ui_6d1622d0f2bc1a5dba81 summary').click()
+        page.locator('[name=home][value=dream]').check()
+        page.reload()
+        ready(page)
+        tab(page, 'jour')
+        expect(start).to_be_in_viewport(ratio=1)
+        assert start.bounding_box()['y'] < page.locator('#@ui_0fdb53fdc03390b555ac').bounding_box()['y']
+        start.tap()
+        edit_fields(page, WISH, PROMISE, STEPS)
+        page.locator('#@ui_3e5c075d2b4b6c9ec482').tap()
+        expect(page.locator('#@ui_8d8654933dce9df40462')).to_be_visible()
+        page.locator('#@ui_3b4a97494d30cbcfb571').tap()
+        page.locator('#@ui_bb7b041e61ae082b871a').tap()
+        expect(page.locator('#@ui_bb7b041e61ae082b871a')).to_have_text(STEPS[1])
+        deliver = page.locator('#@ui_d2956f816a057e4c0977')
+        expect(deliver).to_be_hidden()
+        page.reload()
+        ready(page)
+        page.locator('#@ui_bb7b041e61ae082b871a').tap()
+        for _ in range(2):
+            expect(page.locator('#@ui_8d8654933dce9df40462')).to_be_hidden()
+            promise = page.locator('#@ui_a084a6fb015669bc7272')
+            expect(promise).to_be_in_viewport(ratio=1)
+            expect(promise).to_have_text(PROMISE)
+            expect(deliver).to_be_in_viewport(ratio=1)
+            page.once('dialog', lambda d: d.dismiss())
+            deliver.tap()
+            assert not snap(page)['familyGoals'][0]['fulfilled']
+            page.reload()
+            ready(page)
+        page.once('dialog', lambda d: d.accept())
+        deliver.tap()
+        expect(page.locator('#@ui_b498767e9cd4de2b3640')).to_be_visible()
+        expect(deliver).to_be_hidden()
+        saved = snap(page)
+        assert saved['familyGoals'][0]['fulfilled']
+        history = page.locator('#@ui_b498767e9cd4de2b3640 summary')
+        archive = page.locator('#@ui_8815606dd443e126ad43 article')
+        expect(archive).to_have_count(0)
+        history.tap()
+        expect(archive).to_have_count(1)
+        expect(archive).to_contain_text(PROMISE)
+        history.tap()
+        expect(archive).to_have_count(0)
+        assert snap(page) == saved
+
+def next_step_on_card(browser, url):
+    with journal(browser, url) as page:
+        add(page, steps=['Первый', 'Второй', 'Третий'])
+        toggle = page.locator('#@ui_3b4a97494d30cbcfb571')
+        toggle.click()
+        card = page.locator('#@ui_bb7b041e61ae082b871a')
+        expect(card).to_have_text('Первый')
+        initial = snap(page)
+        page.evaluate("() => {const save = @ui_43b7c75d56f02a885fd7.saveFamilyGoals;\n            @ui_43b7c75d56f02a885fd7.saveFamilyGoals = async (...args) => {@ui_43b7c75d56f02a885fd7.saveFamilyGoals=save;throw Error('QA busy')}}")
+        card.click()
+        expect(page.locator('#@ui_e45a3ef8805a36185d0e')).to_contain_text('QA busy')
+        expect(card).to_have_text('Первый')
+        assert snap(page) == initial
+        page.locator('#@ui_1c17a856416909f27e69').focus()
+        page.keyboard.press('Space')
+        expect(card).to_have_text('Второй')
+        page.reload()
+        ready(page)
+        expect(card).to_have_text('Второй')
+        card.dblclick()
+        expect(card).to_have_text('Третий')
+        assert [step['done'] for step in snap(page)['familyGoals'][0]['steps']] == [True, True, False]
+        details(page)
+        expect(card).to_be_hidden()
+        page.locator('#@ui_443dec2fae440b22abeb input').first.uncheck()
+        toggle.click()
+        expect(card).to_have_text('Первый')
+        for label in ('Первый', 'Третий'):
+            expect(card).to_have_text(label)
+            page.locator('#@ui_1c17a856416909f27e69').focus()
+            page.keyboard.press('Space')
+        expect(card).to_be_hidden()
+        expect(page.locator('#@ui_ae2c30e1b9488418babb')).to_contain_text('очередь взрослого')
+        final = snap(page)
+        assert not final['familyGoals'][0]['fulfilled']
+        assert all((final[k] == initial[k] for k in SHARED))
+        print('PASS one-tap next step, failure/retry, double tap, stored order and explicit adult promise', flush=True)
+
+if __name__ == "__main__":
+    with ThreadingHTTPServer(("127.0.0.1",0),partial(QuietHandler,directory=sys.argv[1])) as server:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        url=f"http://127.0.0.1:{server.server_port}"
+        with sync_playwright() as pw, pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH")) as browser:
+            first_agreement(browser, url)
+            next_step_on_card(browser, url)

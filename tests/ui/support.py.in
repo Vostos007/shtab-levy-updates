@@ -53,6 +53,11 @@ def day(page, date):
     tab(page, 'jour')
     page.locator('#@ui_305b998e7ec1b6146f4f').fill(date)
 
+def day_options(page):
+    options = page.locator('#@ui_eb024fe0583b512af526')
+    if not options.evaluate('el => el.open'):
+        options.locator('summary').click()
+
 def export(page):
     tab(page, 'reglages')
     with page.expect_download() as downloaded:

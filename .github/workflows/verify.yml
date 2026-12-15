@@ -1,6 +1,9 @@
 name: Verify public components
 on: [push, workflow_dispatch]
 permissions: {}
+concurrency:
+  group: verify-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}
 jobs:
   verify:
     runs-on: ubuntu-24.04

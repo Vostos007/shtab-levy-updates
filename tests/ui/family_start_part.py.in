@@ -1,0 +1,100 @@
+import json, os, re, sys, threading
+from copy import deepcopy
+from datetime import datetime, timezone
+from functools import partial
+from http.server import ThreadingHTTPServer
+from playwright.sync_api import expect, sync_playwright
+from alignment import SCAN
+from support import (QuietHandler, TODAY, day, day_options, export, journal,
+    mission_menu, ready, tab, add, restore, details, edit_fields, WISH, PROMISE,
+    STEPS, name_child, pick, navigate)
+def check(browser, url, lang):
+    p = browser.new_page(locale=lang, viewport={'width': 390, 'height': 844}, has_touch=True)
+    p.set_default_timeout(5000)
+    errors = []
+    p.on('pageerror', lambda e: errors.append(str(e)))
+    p.goto(url)
+    ready(p)
+    snap = lambda: p.evaluate('@ui_43b7c75d56f02a885fd7.snapshot({withHistory:true})')
+    empty = snap()
+    assert empty == dict(format='@ui_d0cfd6ca05141f1982c6', version=1, settings=None, days={}, events={}, grades={})
+    for selector in ('#@ui_4b5af442229cf356a686', '#@ui_0fdb53fdc03390b555ac', '#@ui_bbd4a3770d9e9176a3c2', '#@ui_e21a6b0cb193057e06ac', '#@ui_178af533524d64424642'):
+        expect(p.locator(selector)).to_be_hidden()
+    expect(p.locator('#@ui_f448d5f3f65d3033a0d5')).to_be_in_viewport(ratio=1)
+    expect(p.locator('#@ui_4ee7695c43a3c829d43a')).to_be_in_viewport(ratio=1)
+    p.locator('#@ui_f448d5f3f65d3033a0d5').tap()
+    p.locator('#@ui_60ad495caefa424a1eca').tap()
+    assert snap() == empty
+    p.locator('#@ui_f448d5f3f65d3033a0d5').tap()
+    p.locator('#@ui_32cace872c63e8266abb').fill('Picnic')
+    p.locator('[data-fg-step]').fill('Pack lunch')
+    p.locator('#@ui_1123692c38526f59b51b select').select_option('adult')
+    p.locator('#@ui_fca3603685483033a570').tap()
+    p.locator('[data-fg-step]').last.fill('Bring the ball')
+    p.locator('#@ui_6a7d0653a84c945d4ad6').fill('Walk to the park on Sunday')
+    for width, zoom in [(320, 150), (390, 100), (900, 100)]:
+        p.set_viewport_size(dict(width=width, height=800))
+        p.evaluate('n=>document.documentElement.style.fontSize=n+"%"', zoom)
+        assert not (issues := p.evaluate(SCAN)['issues']), issues
+    p.locator('#@ui_3e5c075d2b4b6c9ec482').tap()
+    expect(p.locator('#@ui_189b371de5e6e4cef910')).to_be_hidden()
+    p.reload()
+    ready(p)
+    first = snap()
+    assert first['familyGoals'][0]['steps'][0]['adult'] is True
+    expect(p.locator('#@ui_a084a6fb015669bc7272')).to_contain_text('Walk to the park on Sunday')
+    assert all((first[k] == empty[k] for k in ('days', 'grades', 'events', 'settings')))
+    expect(p.locator('#@ui_4b5af442229cf356a686')).to_be_hidden()
+    expect(p.locator('#@ui_bb7b041e61ae082b871a')).to_contain_text('Pack lunch')
+    p.locator('#@ui_bb7b041e61ae082b871a').tap()
+    expect(p.locator('#@ui_bb7b041e61ae082b871a')).to_contain_text('Bring the ball')
+    expect(p.locator('#@ui_63fcc5211dabf14d926b')).to_have_js_property('value', 1)
+    p.locator('#@ui_3b4a97494d30cbcfb571').tap()
+    p.locator('#@ui_d675d31143ff34af5260').tap()
+    expect(p.locator('#@ui_c989edf18246e9c8cdd6')).to_be_visible()
+    p.locator('#@ui_c989edf18246e9c8cdd6').select_option('fox')
+    p.locator('[name=palette][value=ocean]').check()
+    expect(p.locator('html')).to_have_attribute('data-palette', 'ocean')
+    p.locator('#@ui_4dae29cf780a2467aa89').check()
+    tab(p, 'jour')
+    expect(p.locator('#@ui_4b5af442229cf356a686')).to_be_visible()
+    expect(p.locator('#@ui_178af533524d64424642')).to_be_visible()
+    p.locator('#@ui_f839161355091fcd9e33').fill('9')
+    played = snap()
+    assert list(played['days'].values())[0]['used'] == 9
+    assert played['familyGoals'][0]['steps'][0]['done']
+    tab(p, 'reglages')
+    p.locator('#@ui_4dae29cf780a2467aa89').uncheck()
+    p.locator('#@ui_e9fb44fffc6ce4b8a83c').click()
+    expect(p.locator('#@ui_32cace872c63e8266abb')).to_have_value('Picnic')
+    expect(p.locator('#@ui_1123692c38526f59b51b select').first).to_have_value('adult')
+    p.locator('#@ui_60ad495caefa424a1eca').click()
+    p.reload()
+    ready(p)
+    expect(p.locator('#@ui_4b5af442229cf356a686')).to_be_hidden()
+    expect(p.locator('#@ui_178af533524d64424642')).to_be_visible()
+    assert snap() == played
+    p.locator('#@ui_bb7b041e61ae082b871a').tap()
+    expect(p.locator('#@ui_a084a6fb015669bc7272')).to_have_text('Walk to the park on Sunday')
+    p.once('dialog', lambda d: d.accept())
+    p.locator('#@ui_d2956f816a057e4c0977').tap()
+    expect(p.locator('#@ui_b498767e9cd4de2b3640')).to_be_visible()
+    tab(p, 'reglages')
+    p.locator('#@ui_4dae29cf780a2467aa89').check()
+    tab(p, 'jour')
+    expect(p.locator('#@ui_f839161355091fcd9e33')).to_have_value('9')
+    assert snap()['days'] == played['days']
+    assert not errors, errors
+    p.close()
+    print('PASS', lang, 'first agreement, adult first, personal choice, play toggle, restart and delivery')
+
+def check_languages(browser, url):
+    for lang in ('fr', 'en', 'ru'):
+        check(browser, url, lang)
+
+if __name__ == "__main__":
+    with ThreadingHTTPServer(("127.0.0.1",0),partial(QuietHandler,directory=sys.argv[1])) as server:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        url=f"http://127.0.0.1:{server.server_port}"
+        with sync_playwright() as pw, pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH")) as browser:
+            check_languages(browser, url)

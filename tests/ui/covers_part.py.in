@@ -1,0 +1,129 @@
+import json, os, re, sys, threading
+from copy import deepcopy
+from datetime import datetime, timezone
+from functools import partial
+from http.server import ThreadingHTTPServer
+from playwright.sync_api import expect, sync_playwright
+from alignment import SCAN
+from support import (QuietHandler, TODAY, day, day_options, export, journal,
+    mission_menu, ready, tab, add, restore, details, edit_fields, WISH, PROMISE,
+    STEPS, name_child, pick, navigate)
+def check(browser, url):
+    with journal(browser, url) as p:
+        p.set_default_timeout(4500)
+        p.locator('#@ui_f448d5f3f65d3033a0d5').click()
+        p.locator('#@ui_32cace872c63e8266abb').fill('Поход')
+        p.get_by_role('textbox', name='Шаг 1', exact=True).fill('Собрать рюкзак')
+        p.locator('#@ui_6a7d0653a84c945d4ad6').fill('Поедем в горы')
+        p.locator('#@ui_3e5c075d2b4b6c9ec482').click()
+        expect(p.locator('#@ui_189b371de5e6e4cef910')).to_be_hidden()
+        before = p.evaluate('@ui_43b7c75d56f02a885fd7.snapshot({withHistory:true})')
+        p.locator('#@ui_e9bdf809451a595c670e').click()
+        catalog = p.evaluate('@ui_de2fc1eae78da740c9e5.catalog')
+        assert set(range(25)) <= {c['id'] for c in catalog}
+        expect(p.locator('#@ui_478c45c81e34ed479014 button')).to_have_count(len(catalog))
+        assert p.evaluate('() => {\n            const {catalog,groups}=@ui_de2fc1eae78da740c9e5;\n            return new Set(catalog.map(c=>c.id)).size===catalog.length && catalog.every(c=>\n              groups[c.group] && document.querySelectorAll(\'[name=palette][value="\'+c.palette+\'"]\').length===1 &&\n              (c.id===0?document.querySelector(\'.mountains\'):document.getElementById(c.scene)?.content.querySelector(\'svg\')));\n        }')
+        errors = p.evaluate("() => {\n          const root=document.documentElement;\n          const previous={...root.dataset};\n          const probe=document.createElement('span');\n          const ctx=document.createElement('canvas').getContext('2d');\n          document.body.append(probe);\n          const issues=[];\n          function luminance(name){\n            probe.style.color='var(--'+name+')';\n            ctx.fillStyle=getComputedStyle(probe).color;\n            ctx.fillRect(0,0,1,1);\n            const rgb=ctx.getImageData(0,0,1,1).data;\n            return [0.2126,0.7152,0.0722].reduce((sum,w,i)=>{\n              const c=rgb[i]/255;\n              return sum+w*(c<=0.04045?c/12.92:((c+0.055)/1.055)**2.4);\n            },0);\n          }\n          try{\n            for(const c of @ui_de2fc1eae78da740c9e5.catalog)for(const mode of ['light','dark']){\n              root.dataset.theme=mode;root.dataset.palette=c.palette;\n              const active=getComputedStyle(document.querySelector('#@ui_f2c741d9444cd96e25a7')).accentColor;\n              probe.style.color='#'+(mode==='light'?c.day:c.night);\n              if(active!==getComputedStyle(probe).color)issues.push([c.name,mode,'slider',active]);\n              const [low,high]=['fill-colour','on-fill'].map(luminance).sort((a,b)=>a-b);\n              if((high+.05)/(low+.05)<4.5)issues.push([c.name,mode,'button']);\n              const element=document.querySelector('#@ui_641ddd684bc7388c608a');\n              element.getAnimations().forEach(a=>a.finish());\n              const button=getComputedStyle(element);\n              probe.style.color='var(--on-fill)';\n              if(button.color!==getComputedStyle(probe).color)issues.push([c.name,mode,'label',button.color]);\n              probe.style.color='#'+c.fill;\n              if(button.backgroundColor!==getComputedStyle(probe).color)issues.push([c.name,mode,'fill',button.backgroundColor]);\n              for(const token of ['blue','ink','mut','red','gold','ok'])for(const surface of ['card','bg','tint','band']){\n                const [a,b]=[luminance(token),luminance(surface)].sort((a,b)=>a-b);\n                if((b+.05)/(a+.05)<4.5)issues.push([c.name,mode,token,surface]);\n              }\n            }\n          }finally{Object.assign(root.dataset,previous);probe.remove()}\n          return issues;\n        }")
+        assert not errors, errors
+
+        def select_cover(entry):
+            group = entry['group']
+            p.locator(f'#@ui_18cb5269a275e69da876 button[value="{group}"]').click()
+            count = sum((c['group'] == group for c in catalog))
+            expect(p.locator('#@ui_478c45c81e34ed479014 button:visible')).to_have_count(count)
+            button = p.locator(f'''#@ui_478c45c81e34ed479014 button[value="{entry['id']}"]''')
+            expect(button).to_have_accessible_name(entry['name'])
+            assert button.locator('span').is_visible() == (group == 0)
+            answer = p.locator('#@ui_a657c8fe348b867474a9')
+            expect(answer).to_be_empty()
+            top = button.bounding_box()['y']
+            button.click()
+            assert abs(button.bounding_box()['y'] - top) < 1
+            if group:
+                expect(answer).to_be_visible()
+                expect(answer).to_have_text(entry['name'])
+                expect(answer).to_have_css('color', 'rgb(255, 255, 255)')
+                expect(answer).to_have_css('background-color', 'rgb(17, 21, 30)')
+            else:
+                expect(answer).to_be_empty()
+            expect(p.locator('#@ui_5c1d94c9c677a98eb3e1 svg')).to_be_visible()
+            title = p.locator('#@ui_5c1d94c9c677a98eb3e1 .posterTitle')
+            if group == 2:
+                expect(title).to_have_text(entry['name'])
+                assert title.evaluate('el=>el.getBBox().x+el.getBBox().width<396')
+            else:
+                expect(title).to_have_count(0)
+            expect(p.locator('#@ui_478c45c81e34ed479014 .posterTitle')).to_have_count(0)
+        assert {(c['id'], c['group']) for c in catalog} >= {(11, 0), (24, 1)}
+        for entry in catalog:
+            select_cover(entry)
+        p.locator('#@ui_18cb5269a275e69da876 button[value="1"]').click()
+        p.locator('#@ui_478c45c81e34ed479014 button[value="6"]').click()
+        p.locator('#@ui_478c45c81e34ed479014 button[value="7"]').click()
+        expect(p.locator('#@ui_a657c8fe348b867474a9')).to_have_text('Воздушный порт')
+        if os.getenv('HOME_SHOTS'):
+            p.screenshot(animations='disabled', path=os.path.join(os.environ['HOME_SHOTS'], 'games.png'))
+        p.set_viewport_size({'width': 320, 'height': 740})
+        select_cover(next((c for c in catalog if c['id'] == 23)))
+        assert p.locator('#@ui_5598fe046ad26d6dc116').evaluate('d=>d.scrollWidth<=d.clientWidth')
+        p.locator('#@ui_dd14e6c18eae767a8793').check()
+        p.locator('#@ui_641ddd684bc7388c608a').click()
+        expect(p.locator('#@ui_5598fe046ad26d6dc116')).to_be_hidden()
+        p.reload()
+        ready(p)
+        tab(p, 'jour')
+        expect(p.locator('html')).to_have_attribute('data-palette', 'art23')
+        p.locator('#@ui_3b4a97494d30cbcfb571').click()
+        p.locator('#@ui_e9bdf809451a595c670e').click()
+        expect(p.locator('#@ui_478c45c81e34ed479014 button[aria-pressed=true]:visible')).to_have_text('Фестиваль')
+        if os.getenv('HOME_SHOTS'):
+            p.set_viewport_size({'width': 390, 'height': 940})
+            p.screenshot(animations='disabled', path=os.path.join(os.environ['HOME_SHOTS'], 'music-picker.png'))
+        select_cover(next((c for c in catalog if c['id'] == 8)))
+        p.locator('#@ui_dd14e6c18eae767a8793').check()
+        p.locator('#@ui_f2c741d9444cd96e25a7').fill('65')
+        for width in [320, 390]:
+            p.set_viewport_size({'width': width, 'height': 820})
+            assert p.locator('#@ui_5598fe046ad26d6dc116').evaluate('d=>d.scrollWidth<=d.clientWidth')
+        if os.getenv('HOME_SHOTS'):
+            p.screenshot(animations='disabled', path=os.path.join(os.environ['HOME_SHOTS'], 'covers.png'))
+        p.locator('#@ui_641ddd684bc7388c608a').click()
+        expect(p.locator('#@ui_5598fe046ad26d6dc116')).to_be_hidden()
+        expect(p.locator('html')).to_have_attribute('data-palette', 'art8')
+        expect(p.locator('#@ui_9ae737086a35d49b4c8f > .coverArt')).to_have_css('filter', 'hue-rotate(65deg)')
+        mission_menu(p)
+        p.locator('[data-cover-day]').click()
+        f = p.locator('#@ui_5604cce6b01070e65bd3')
+        f.set_input_files(dict(name='bad.png', mimeType='image/png', buffer=b'not a photo'))
+        expect(p.locator('#@ui_d62af3498576813e34a2')).not_to_be_empty()
+        f.set_input_files(dict(name='photo.png', mimeType='image/png', buffer=p.screenshot()))
+        expect(p.locator('#@ui_5c1d94c9c677a98eb3e1 img')).to_be_visible()
+        p.locator('#@ui_f29b6d63baf49c3a50d9').fill('80')
+        p.locator('#@ui_641ddd684bc7388c608a').click()
+        expect(p.locator('#@ui_5598fe046ad26d6dc116')).to_be_hidden()
+        expect(p.locator('#@ui_d5519d3c29a3b2a29be7 img.coverArt')).to_be_visible()
+        p.reload()
+        ready(p)
+        tab(p, 'jour')
+        expect(p.locator('html')).to_have_attribute('data-palette', 'art8')
+        expect(p.locator('#@ui_d5519d3c29a3b2a29be7 img.coverArt')).to_have_css('object-position', '50% 80%')
+        expect(p.locator('#@ui_9ae737086a35d49b4c8f > .coverArt')).to_be_visible()
+        p.locator('#@ui_3b4a97494d30cbcfb571').click()
+        p.locator('#@ui_e9bdf809451a595c670e').click()
+        selected = p.locator('#@ui_478c45c81e34ed479014 button[aria-pressed="true"]')
+        expect(selected).to_be_visible()
+        expect(selected).to_have_text('Ралли')
+        expect(p.locator('#@ui_f2c741d9444cd96e25a7')).to_have_value('65')
+        p.locator('#@ui_ec2fce4669d8c49383b5').click()
+        mission_menu(p)
+        p.locator('[data-cover-day]').click()
+        p.locator('#@ui_983a26fa7bc13b2dce50').click()
+        expect(p.locator('#@ui_d5519d3c29a3b2a29be7 img.coverArt')).to_have_count(0)
+        assert before == p.evaluate('@ui_43b7c75d56f02a885fd7.snapshot({withHistory:true})')
+
+if __name__ == "__main__":
+    with ThreadingHTTPServer(("127.0.0.1",0),partial(QuietHandler,directory=sys.argv[1])) as server:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        url=f"http://127.0.0.1:{server.server_port}"
+        with sync_playwright() as pw, pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH")) as browser:
+            check(browser, url)

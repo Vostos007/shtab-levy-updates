@@ -1,0 +1,106 @@
+import json, os, re, sys, threading
+from copy import deepcopy
+from datetime import datetime, timezone
+from functools import partial
+from http.server import ThreadingHTTPServer
+from playwright.sync_api import expect, sync_playwright
+from alignment import SCAN
+from support import (QuietHandler, TODAY, day, day_options, export, journal,
+    mission_menu, ready, tab, add, restore, details, edit_fields, WISH, PROMISE,
+    STEPS, name_child, pick, navigate)
+def choose_copy(p, data, name='журнал.json'):
+    p.locator('#@ui_00117aed39a9c7e1ef6f').set_input_files({'name': name, 'mimeType': 'application/json', 'buffer': json.dumps(data).encode()})
+
+def backup_dates(browser, url):
+    with journal(browser, url) as page:
+        empty = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        clock = datetime(2026, 3, 29, 22, 15, tzinfo=timezone.utc)
+        page.clock.set_fixed_time(clock)
+        new_file = export(page)
+        assert new_file == dict(empty, createdAt='2026-03-29T22:15:00.000Z')
+
+        def check(data, created, period):
+            choose_copy(page, data)
+            expect(page.locator('#@ui_17f0226c32f700bf1c07')).to_have_text(created)
+            expect(page.locator('#@ui_59299303a0f50255fcdc')).to_have_text(period)
+            page.locator('#@ui_008f7dae838191865581').click()
+        check(new_file, '30.03.2026, 00:15', 'Нет записей с датой')
+        check(dict(new_file, createdAt='2026-03-30T01:15:00+03:00'), '30.03.2026, 00:15', 'Нет записей с датой')
+        check(dict(empty, settings={'startDate': '2010-01-01'}), 'Не указано', 'Нет записей с датой')
+        grade = {'date': '2024-12-29', 'sub': 'Maths', 'val': 17, 'ts': 1}
+        event = {'date': '2026-01-06', 'title': 'Занятие', 'rep': 'w', 'skip': ['2028-01-01']}
+        check(dict(empty, grades={'g': grade}), 'Не указано', '29.12.2024')
+        check(dict(empty, events={'e': event}), 'Не указано', '06.01.2026')
+        check(dict(empty, createdAt='2026-02-31T12:00:00.000Z', days={TODAY: {'used': 2}}), 'Не указано', '07.12.2026')
+        check(dict(empty, days={'2026-01-03': {}, '2025-12-30': {}}), 'Не указано', '30.12.2025 – 03.01.2026')
+        dated = dict(empty, days={'2025-03-08': {}, '2025-01-01': {}}, grades={'g': grade}, events={'e': event})
+        check(dated, 'Не указано', '29.12.2024 – 06.01.2026')
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == empty
+        restore(page, dict(dated, createdAt=new_file['createdAt']))
+        page.clock.set_fixed_time(datetime(2026, 12, 8, 2, 34, tzinfo=timezone.utc))
+        again = export(page)
+        assert again == dict(dated, createdAt='2026-12-08T02:34:00.000Z')
+        check(again, '08.12.2026, 03:34', '29.12.2024 – 06.01.2026')
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == dated
+
+def preview_before_restore(browser, url):
+    monday = dict(k='book', ru='Книга', pts=2, weekdays=[1])
+    hidden = dict(k='art', ru='Рисование', pts=3, off=True)
+    data = dict(format='@ui_d0cfd6ca05141f1982c6', version=3, settings={'items': [monday], 'legacyMissionItems': [monday, hidden], 'legacyMissionSoloMult': 2}, days={TODAY: {'missions': [monday]}, '2026-12-06': {'missions': []}, '2026-12-05': {'c': {'art': True}}}, grades={}, events={})
+    with journal(browser, url) as p:
+        empty = p.evaluate('@ui_43b7c75d56f02a885fd7.snapshot({withHistory:true})')
+        tab(p, 'reglages')
+        choose_copy(p, data, 'семья <декабрь>.json')
+        region = p.locator('#@ui_3277fd58a0efb7fc03dc')
+        expect(region).to_be_visible()
+        expect(p.locator('#@ui_1bb4a6c4b6d6b63b42fa')).to_have_text('семья <декабрь>.json')
+        expect(p.locator('#@ui_54c11e68a470347a38e3')).to_have_text('3')
+        expect(p.locator('#@ui_0e3697c027071cc3983f')).to_have_text('3')
+        expect(p.locator('#@ui_99010b2e195b8d99e4bc')).to_have_text('1')
+        expect(p.locator('#@ui_59165a10beb50c1fbddf')).to_have_text('Нет')
+        for width in (320, 390):
+            p.set_viewport_size(dict(width=width, height=844))
+            assert region.evaluate('el=>el.scrollWidth===el.clientWidth')
+            assert p.locator('#@ui_672cf6c8252b52afa336').bounding_box()['height'] >= 44
+            if os.getenv('PREVIEW_SCREENSHOTS'):
+                region.screenshot(path=os.path.join(os.environ['PREVIEW_SCREENSHOTS'], f'preview-{width}.png'))
+        assert p.evaluate('@ui_43b7c75d56f02a885fd7.snapshot({withHistory:true})') == empty
+        p.get_by_role('button', name='Отмена', exact=True).click()
+        expect(region).to_be_hidden()
+        expect(p.locator('#@ui_42263d0be032d27d5497')).to_be_focused()
+        assert p.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == empty
+        choose_copy(p, data, 'другая копия.json')
+        expect(p.locator('#@ui_1bb4a6c4b6d6b63b42fa')).to_have_text('другая копия.json')
+        p.get_by_role('button', name='Восстановить', exact=True).click()
+        expect(p.locator('#@ui_5f28a69aed306a9bea9a')).to_contain_text('Копия загружена')
+        expect(region).to_be_hidden()
+        assert p.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == data
+        choose_copy(p, empty, 'пустая копия.json')
+        expect(p.locator('#@ui_54c11e68a470347a38e3')).to_have_text('0')
+        expect(p.locator('#@ui_0e3697c027071cc3983f')).to_have_text('0')
+        p.locator('#@ui_672cf6c8252b52afa336').click()
+        expect(p.locator('#@ui_5f28a69aed306a9bea9a')).to_contain_text('только в пустой журнал')
+        assert p.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == data
+
+def latest_file_wins(browser, url):
+    with journal(browser, url) as p:
+        tab(p, 'reglages')
+        empty = p.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        p.evaluate("() => {\n          const read=File.prototype.text;\n          File.prototype.text=async function(){\n            if(this.name==='slow.json') await new Promise(resolve=>window.releaseRead=resolve);\n            return read.call(this);\n          };\n        }")
+        choose_copy(p, empty, 'slow.json')
+        p.wait_for_function('typeof window.releaseRead==="function"')
+        choose_copy(p, dict(empty, days={TODAY: {'note': 'Вторая'}}), 'fast.json')
+        expect(p.locator('#@ui_1bb4a6c4b6d6b63b42fa')).to_have_text('fast.json')
+        p.evaluate('releaseRead()')
+        p.locator('#@ui_672cf6c8252b52afa336').click()
+        expect(p.locator('#@ui_5f28a69aed306a9bea9a')).to_contain_text('Копия загружена')
+        assert p.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == dict(empty, days={TODAY: {'note': 'Вторая'}})
+
+if __name__ == "__main__":
+    with ThreadingHTTPServer(("127.0.0.1",0),partial(QuietHandler,directory=sys.argv[1])) as server:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        url=f"http://127.0.0.1:{server.server_port}"
+        with sync_playwright() as pw, pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH")) as browser:
+            backup_dates(browser, url)
+            preview_before_restore(browser, url)
+            latest_file_wins(browser, url)

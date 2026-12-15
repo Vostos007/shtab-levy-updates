@@ -1,0 +1,34 @@
+import json, os, re, sys, threading
+from copy import deepcopy
+from datetime import datetime, timezone
+from functools import partial
+from http.server import ThreadingHTTPServer
+from playwright.sync_api import expect, sync_playwright
+from alignment import SCAN
+from support import (QuietHandler, TODAY, day, day_options, export, journal,
+    mission_menu, ready, tab, add, restore, details, edit_fields, WISH, PROMISE,
+    STEPS, name_child, pick, navigate)
+def layouts(browser, url):
+    for lang in ['ru', 'fr', 'en']:
+        p = browser.new_page(locale=lang, viewport={'width': 320, 'height': 720}, has_touch=True)
+        p.goto(url)
+        ready(p)
+        name_child(p, 'A' * 36)
+        name_child(p, 'Léo & Zoé <3', create=True)
+        p.evaluate("document.documentElement.style.fontSize='150%'")
+        for view in ('jour', 'calendrier', 'reglages'):
+            tab(p, view)
+            expect(p.locator('#@ui_ccb632d6074d914b34f9')).to_be_visible()
+            p.locator('#@ui_10910087de24bfcabe85').tap()
+            expect(p.locator('[aria-current=true]')).to_have_text('Léo & Zoé <3')
+            assert not (issues := p.evaluate(SCAN)['issues']), (lang, view, issues)
+            p.locator('#@ui_58279a4c1c1d7031de16').tap()
+        p.close()
+    print('PASS mobile layout, long names and large type in three languages')
+
+if __name__ == "__main__":
+    with ThreadingHTTPServer(("127.0.0.1",0),partial(QuietHandler,directory=sys.argv[1])) as server:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        url=f"http://127.0.0.1:{server.server_port}"
+        with sync_playwright() as pw, pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH")) as browser:
+            layouts(browser, url)

@@ -8,16 +8,26 @@ on:
       - '.github/workflows/ui.yml'
       - 'tests/ui/**'
       - 'tests/ui_check.py'
+      - 'tests/ui-duration.json'
       - 'tests/ui-requirements.txt'
       - 'tests/release.py'
       - 'web/geometry.js'
 permissions: {}
+concurrency:
+  group: ui-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref != 'refs/heads/main' }}
 jobs:
   interface:
     if: github.repository == 'Vostos007/shtab-levy-updates' && !github.event.release.prerelease
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    name: interface-${{ matrix.shard }}
     runs-on: ubuntu-24.04
     env:
       TZ: Europe/Paris
+      UI_SHARD: ${{ matrix.shard }}
     timeout-minutes: 18
     steps:
       - name: Fetch public tests only
@@ -25,7 +35,7 @@ jobs:
           git init -q
           git fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
-          git checkout FETCH_HEAD -- tests/ui tests/ui_check.py tests/ui-requirements.txt tests/release.py web/geometry.js
+          git checkout FETCH_HEAD -- tests/ui tests/ui-duration.json tests/ui_check.py tests/ui-requirements.txt tests/release.py web/geometry.js
       - name: Resolve release metadata
         env:
           GH_TOKEN: ${{ github.token }}

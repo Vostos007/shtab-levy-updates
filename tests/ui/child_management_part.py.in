@@ -1,0 +1,48 @@
+import json, os, re, sys, threading
+from copy import deepcopy
+from datetime import datetime, timezone
+from functools import partial
+from http.server import ThreadingHTTPServer
+from playwright.sync_api import expect, sync_playwright
+from alignment import SCAN
+from support import (QuietHandler, TODAY, day, day_options, export, journal,
+    mission_menu, ready, tab, add, restore, details, edit_fields, WISH, PROMISE,
+    STEPS, name_child, pick, navigate)
+def edit(p, index):
+    p.locator('.child-edit').nth(index).tap()
+    expect(p.locator('#@ui_e0bd30f882f8f1f0b42a')).to_be_visible()
+
+def order(p, names):
+    expect(p.locator('#@ui_d8a13ec38d15d82d319b .child-row > button:first-child')).to_have_text(names)
+    expect(p.locator('#@ui_b62bc317ec4c29f7e612 option')).to_have_text(names)
+
+def layouts(browser, url):
+    for lang in ('ru', 'fr', 'en'):
+        p = browser.new_page(locale=lang, viewport={'width': 320, 'height': 700}, has_touch=True)
+        p.goto(url)
+        ready(p)
+        name_child(p, 'A' * 36)
+        name_child(p, 'Zoé', True)
+        p.evaluate("document.documentElement.style.fontSize='135%'")
+        p.locator('#@ui_10910087de24bfcabe85').tap()
+        edit(p, 0)
+        field = p.locator('#@ui_e0bd30f882f8f1f0b42a')
+        field.tap()
+        p.set_viewport_size({'width': 320, 'height': 372})
+        expect(field).to_be_focused()
+        p.wait_for_function('() => {\n          const b=document.activeElement.getBoundingClientRect();\n          return [b.top+6,b.bottom-6].every(y=>document.elementFromPoint(b.left+20,y)===document.activeElement)\n        }')
+        p.set_viewport_size({'width': 320, 'height': 700})
+        for next_button in ('#@ui_4135d88d5ab270826f7e', '#@ui_c6fcdbe9b194ee42bb12', '#@ui_f43d144e0e96400ed8e6 summary', '#@ui_7e899ec6bd659cb47f89 button'):
+            p.wait_for_timeout(120)
+            assert not (issues := p.evaluate(SCAN)['issues']), (lang, next_button, issues)
+            p.locator(next_button).tap()
+        order(p, ['A' * 36, 'Zoé'])
+        p.close()
+    print('PASS profile actions with enlarged text, a short keyboard viewport and three locales')
+
+if __name__ == "__main__":
+    with ThreadingHTTPServer(("127.0.0.1",0),partial(QuietHandler,directory=sys.argv[1])) as server:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        url=f"http://127.0.0.1:{server.server_port}"
+        with sync_playwright() as pw, pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH")) as browser:
+            layouts(browser, url)

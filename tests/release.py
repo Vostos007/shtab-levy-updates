@@ -119,6 +119,71 @@ def launch(errors):
     print("Launch ms", elapsed[1], "PSS KiB", pss[1], "controls", len(buttons), flush=True)
 
 
+
+def control(label=None, widget=None):
+    # Wait only for rendering. Never repeat an input or expose the UI dump.
+    for _ in range(6):
+        for node in snapshot().iter("node"):
+            if node.get("package") != PACKAGE or node.get("enabled") != "true":
+                continue
+            if label and label != node.get("text"):
+                continue
+            if widget and node.get("class") != "android.widget." + widget:
+                continue
+            x, y, r, b = map(int, re.findall(r"-?\d+", node.get("bounds")))
+            if x >= 0 and y >= 0 and r > x and b > y:
+                return str((x + r) // 2), str((y + b) // 2)
+        time.sleep(1)
+    raise SystemExit("Missing accessible control: " + (label or widget))
+
+
+def tap(label):
+    shell("input", "tap", *control(label))
+
+
+def seed_calendar():
+    tap("Later")
+    tap("Calendar")
+    shell("input", "tap", *control(widget="EditText"))
+    time.sleep(1)
+    shell("input", "text", "QAEvent")
+    control("QAEvent", "EditText")
+    if "mInputShown=true" in shell("dumpsys", "input_method"):
+        shell("input", "keyevent", "4")
+        control("QAEvent", "EditText")
+    tap("Add")
+    control("Delete event: QAEvent", "Button")
+    print("Accessible calendar and keyboard entry passed", flush=True)
+
+
+def check_calendar():
+    tap("Calendar")
+    control("Delete event: QAEvent", "Button")
+
+
+def offline_restart(errors):
+    shell("cmd", "connectivity", "airplane-mode", "enable")
+    shell("svc", "wifi", "disable")
+    require(shell("settings", "get", "global", "airplane_mode_on") == "1", "Offline mode failed")
+    shell("am", "force-stop", PACKAGE)
+    launch(errors)
+    check_calendar()
+    shell("settings", "put", "system", "accelerometer_rotation", "0")
+    shell("settings", "put", "system", "user_rotation", "1")
+    try:
+        for _ in range(6):
+            if snapshot().get("rotation") == "1":
+                break
+            time.sleep(1)
+        else:
+            raise SystemExit("Landscape not reached")
+        control("Calendar")
+    finally:
+        shell("settings", "put", "system", "user_rotation", "0")
+    control("Calendar")
+    print("Offline restart, retained calendar entry and rotation passed", flush=True)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as work:
         os.chdir(work)
@@ -134,8 +199,14 @@ if __name__ == "__main__":
         errors = []
         run("adb", "install", "old.apk")
         launch(errors)
+        extended = shell("getprop", "ro.build.version.sdk") == "35"
+        if extended:
+            seed_calendar()
         run("adb", "install", "-r", "new.apk")
         launch(errors)
+        if extended:
+            check_calendar()
+            offline_restart(errors)
         shell("cmd", "uimode", "night", "yes")
         launch(errors)
         shell("settings", "put", "system", "font_scale", "1.3")

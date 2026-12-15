@@ -1,0 +1,44 @@
+name: Audit public output
+on:
+  workflow_run:
+    workflows: [Published interface, Published Android checks, Verify public components]
+    types: [completed]
+permissions:
+  actions: read
+jobs:
+  audit:
+    if: github.repository == 'Vostos007/shtab-levy-updates' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check public logs without checkout or artifact extraction
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, time
+          run = int(os.environ["RUN_ID"])
+          root = "repos/" + os.environ["GITHUB_REPOSITORY"] + "/actions/"
+          def read(path):
+              for delay in (0, 5, 15, 30):
+                  time.sleep(delay)
+                  result = subprocess.run(["gh", "api", root + path], capture_output=True, timeout=30)
+                  if result.returncode == 0 and result.stdout:
+                      return result.stdout
+              raise SystemExit("Unable to audit all logs")
+          base = f"runs/{run}/"
+          if json.loads(read(base+"artifacts"))["total_count"]:
+              raise SystemExit("Unexpected artifact")
+          jobs = json.loads(read(base+"jobs?per_page=100"))
+          if not jobs["jobs"] or len(jobs["jobs"]) != jobs["total_count"]:
+              raise SystemExit("Incomplete job list")
+          forbidden = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----|github_pat_[A-Za-z0-9_]{40,}|gh[pousr]_[A-Za-z0-9]{30,}|/Users/(?!runner/)[^/\s]+/|<hierarchy rotation=|data:image/[^;]+;base64,[A-Za-z0-9+/]{80,}|Authorization:\s*Bearer\s+[A-Za-z0-9_.-]{16,}", re.I)
+          for job in jobs["jobs"]:
+              if job["status"] != "completed" or job["conclusion"] == "skipped":
+                  continue
+              log = read(f"jobs/{int(job['id'])}/logs")
+              if forbidden.search(log):
+                  raise SystemExit("Potential sensitive output. Review the source run privately.")
+          print("Public output checked", run)
+          PY

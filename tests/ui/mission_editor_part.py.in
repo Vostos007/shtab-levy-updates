@@ -1,0 +1,770 @@
+import json, os, re, sys, threading
+from copy import deepcopy
+from datetime import datetime, timezone
+from functools import partial
+from http.server import ThreadingHTTPServer
+from playwright.sync_api import expect, sync_playwright
+from alignment import SCAN
+from support import (QuietHandler, TODAY, day, day_options, export, journal,
+    mission_menu, ready, tab, add, restore, details, edit_fields, WISH, PROMISE,
+    STEPS, name_child, pick, navigate)
+def quantities(browser, url):
+    mission = dict(k='walk', ru='Walk', qty=True, u='км', base=0.5, step=0.001, max=0, pts=1)
+    with journal(browser, url, days={TODAY: {'missions': [mission], 'q': {'walk': 0.5}}}) as page:
+        day(page, TODAY)
+        score = page.locator('[data-pk="walk"]')
+        expect(score).to_have_text('+1')
+        mission_menu(page, 'walk')
+        page.locator('[data-edit-day="walk"]').click()
+        page.locator('#@ui_c98411f3a1289251b04c').fill('Evening walk')
+        expect(page.locator('#@ui_871d91356971b3e532e6')).to_contain_text('0.5 км')
+        page.locator('#@ui_db66f042abdb59cd33e8').click()
+        expect(score).to_have_text('+1')
+        page.locator('.mission-line [data-step="0.001"]').click()
+        record = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')['days'][TODAY]
+        assert record['q']['walk'] == 0.501
+        assert record['missions'][0]['base'] == 0.5 and record['missions'][0]['step'] == 0.001
+
+def disabled_quantity(browser, url):
+    mission = dict(k='walk', ru='Прогулка', qty=True, u='км', base=1, step=1, max=0, pts=2, off=True)
+    with journal(browser, url, days={TODAY: {'missions': [mission], 'q': {'walk': 1}}}) as page:
+        day(page, TODAY)
+        amount = page.locator('[data-qk="walk"]')
+        expect(page.locator('[data-pk="walk"]')).to_have_text('+2')
+        amount.fill('0')
+        expect(amount).to_be_focused()
+        expect(page.locator('[data-pk="walk"]')).to_have_text('0')
+
+def order(browser, url):
+    with journal(browser, url) as page:
+        tab(page, 'reglages')
+        page.locator('details[data-g="missions"] summary').click()
+        buttons = page.locator('[data-mg]')
+
+        def keys():
+            return buttons.evaluate_all('buttons => buttons.map(button => button.dataset.mg)')
+        original = keys()
+        page.locator('[data-mg="maison"]').click()
+        page.locator('#@ui_24b6bbf0efebef496660').click()
+        page.locator('#@ui_7d47f3a9e0d78e81dce2').click()
+        assert keys() == original
+        expect(page.locator('#@ui_2f04c373c8a74073b688')).to_be_hidden()
+        page.locator('[data-mg="maison"]').click()
+        page.locator('#@ui_24b6bbf0efebef496660').click()
+        page.locator('#@ui_db66f042abdb59cd33e8').click()
+        page.locator('#@ui_ce77a1efa486446f1885').click()
+        expect(page.locator('#@ui_2f04c373c8a74073b688')).to_be_hidden()
+        expected = original.copy()
+        i = expected.index('maison')
+        expected[i - 1], expected[i] = (expected[i], expected[i - 1])
+        assert keys() == expected
+        page.reload()
+        page.locator('#@ui_7ae4495c83dd7323b71c:not([inert])').wait_for()
+        assert [x['k'] for x in page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')['settings']['items']] == expected
+
+def day_actions(browser, url):
+    homework = dict(k='devoirs', ru='Домашка', pts=2)
+    reading = dict(k='read', ru='Книга', pts=1)
+    paint = dict(k='paint', ru='Рисование', pts=3, weekdays=[])
+    older, sibling = ('2026-12-05', '2026-12-08')
+    recorded = dict(missions=[homework, reading], c={'devoirs': True, 'seul': True, 'read': True}, q={'devoirs': 1}, note='Записанный день', used=10)
+    data = dict(format='@ui_d0cfd6ca05141f1982c6', version=3, settings={'items': [homework, reading, paint]}, days={older: {'c': {'devoirs': True}}, TODAY: recorded, sibling: deepcopy(recorded)}, events={}, grades={})
+    with journal(browser, url) as page:
+        restore(page, data)
+        day(page, TODAY)
+        before = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        replace = page.locator('[data-replace-day="devoirs"]')
+        mission_menu(page, 'devoirs')
+        replace.click()
+        expect(page.locator('#@ui_9590ce85999512c1f476')).to_contain_text('Домашка')
+        field = page.get_by_label('Найти или создать миссию', exact=True)
+        expect(field).to_be_visible()
+        expect(page.locator('#@ui_73532fc9b73d17319c6d')).to_be_disabled()
+        field.fill('рис')
+        page.keyboard.press('Escape')
+        expect(replace).to_be_focused()
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == before
+        replace.click()
+        expect(field).to_have_value('')
+        field.fill('рис')
+        choice = page.locator('#@ui_65eb2d37c8d03e80d6c1').get_by_role('button', name='Рисование', exact=True)
+        prompts = []
+
+        def decline(dialog):
+            prompts.append(dialog.message)
+            dialog.dismiss()
+        page.on('dialog', decline)
+        choice.click()
+        assert not prompts, f'Unexpected confirmation for a single replacement: {prompts}'
+        expect(page.locator('#@ui_8fb8c18f436e8c78418d')).to_contain_text('Рисование')
+        expected = deepcopy(before)
+        selected = expected['days'][TODAY]
+        selected['missions'][0] = dict(k='paint', ru='Рисование', pts=3, chosen=True)
+        selected.update(c={'read': True}, q={})
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == expected
+        mission_menu(page, 'paint')
+        remove = page.locator('[data-remove-day="paint"]')
+        page.evaluate("() => {\n          const save=@ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45;\n          window.calls=0;\n          @ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45=async (...args)=>{\n            if (++calls===1) throw Error('QA disk full');\n            await new Promise(resolve=>window.finishWrite=resolve);\n            return save(...args);\n          };\n        }")
+        remove.click()
+        expect(page.locator('#@ui_8fb8c18f436e8c78418d')).to_contain_text('QA disk full')
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == expected
+        remove.evaluate('b=>{b.click();b.click()}')
+        assert page.evaluate('calls') == 2
+        page.evaluate('finishWrite()')
+        expect(page.locator('#@ui_8fb8c18f436e8c78418d')).to_contain_text('убрана')
+        selected['missions'].pop(0)
+        page.reload()
+        ready(page)
+        day(page, TODAY)
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == expected
+        expect(page.locator('[data-k="read"]')).to_be_checked()
+        mission_menu(page, 'read')
+        page.locator('[data-replace-day="read"]').click()
+        day(page, sibling)
+        expect(page.locator('#@ui_65eb2d37c8d03e80d6c1')).to_be_hidden()
+        expect(page.locator('[data-k="devoirs"]')).to_be_checked()
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == expected
+        day(page, TODAY)
+        mission_menu(page, 'read')
+        remove = page.locator('[data-remove-day="read"]')
+        remove.click()
+        assert not prompts, f'Unexpected confirmation for a single removal: {prompts}'
+        expect(page.locator('#@ui_8fb8c18f436e8c78418d')).to_contain_text('убрана')
+        selected.update(missions=[], c={})
+        page.reload()
+        ready(page)
+        day(page, TODAY)
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == expected
+        expect(page.locator('#@ui_d5519d3c29a3b2a29be7 [data-mission-menu]')).to_have_count(0)
+
+def create_replacement(browser, url):
+    task = dict(k='art', ru='Рисовать', pts=3, weekdays=[1, 3])
+    other = dict(k='puzzle', ru='Собрать пазл', pts=7, weekdays=[])
+    off = dict(k='off', ru='Архив', pts=1, off=True)
+    record = {'missions': [other, task], 'c': {'puzzle': True, 'art': True}, 'note': 'Сохранить', 'used': 10}
+    tomorrow = '2026-12-08'
+    raw = dict(format='@ui_d0cfd6ca05141f1982c6', version=3, settings={'items': [task, other, off]}, days={TODAY: record, tomorrow: {'missions': [task, other]}, '2026-12-05': {'c': {'art': True}}}, grades={}, events={})
+    with journal(browser, url) as page:
+        restore(page, raw)
+        day(page, TODAY)
+        before = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        mission_menu(page, 'art')
+        page.locator('[data-replace-day="art"]').click()
+        field = page.get_by_label('Найти или создать миссию', exact=True)
+        submit = page.locator('#@ui_73532fc9b73d17319c6d')
+        for unavailable in [' РИСОВАТЬ ', 'Собрать   пазл', 'Архив']:
+            field.fill(unavailable)
+            expect(submit).to_be_disabled()
+            field.press('Enter')
+        field.fill('  Сложить   оригами  ')
+        expect(submit).to_have_text('Создать')
+        page.keyboard.press('Escape')
+        expect(page.locator('#@ui_65eb2d37c8d03e80d6c1')).to_be_hidden()
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == before
+        page.locator('[data-replace-day="art"]').click()
+        field.fill('  Сложить   оригами  ')
+        page.evaluate("() => {\n          const save=@ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45;\n          @ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45=async (...args)=>{@ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45=save;throw Error('QA disk full')};\n        }")
+        submit.click()
+        expect(page.locator('#@ui_8fb8c18f436e8c78418d')).to_contain_text('QA disk full')
+        expect(field).to_have_value('  Сложить   оригами  ')
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == before
+        second = page.context.new_page()
+        second.goto(url)
+        ready(second)
+        day(second, tomorrow)
+        mission_menu(second, 'art')
+        second.locator('[data-replace-day="art"]').click()
+        second.get_by_label('Найти или создать миссию', exact=True).fill('СЛОЖИТЬ ОРИГАМИ')
+        field.press('Enter')
+        expect(page.locator('#@ui_65eb2d37c8d03e80d6c1')).to_be_hidden()
+        saved = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        new = saved['settings']['items'][-1]
+        assert new == dict(k=new['k'], ru='Сложить оригами', pts=1, weekdays=[])
+        entry = dict(k=new['k'], ru=new['ru'], pts=1, chosen=True)
+        expected = deepcopy(before)
+        expected['settings'].update(legacyMissionItems=deepcopy(before['settings']['items']), legacyMissionSoloMult=2)
+        expected['settings']['items'].append(new)
+        expected['days'][TODAY]['missions'][1] = entry
+        del expected['days'][TODAY]['c']['art']
+        assert saved == expected
+        second.locator('#@ui_73532fc9b73d17319c6d').click()
+        expect(second.locator('#@ui_8fb8c18f436e8c78418d')).to_contain_text('другом окне')
+        assert second.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == expected
+        second.close()
+        day(page, tomorrow)
+        mission_menu(page, 'art')
+        page.locator('[data-replace-day="art"]').click()
+        field.fill('  СЛОЖИТЬ   ОРИГАМИ ')
+        expect(submit).to_have_text('Заменить')
+        field.press('Enter')
+        expect(page.locator('#@ui_65eb2d37c8d03e80d6c1')).to_be_hidden()
+        expected['days'][tomorrow]['missions'][0] = entry
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == expected
+
+def redo_sequence(browser, url):
+    homework = dict(k='devoirs', ru='Домашка', pts=3, soloMult=2, weekdays=[1, 3])
+    piano = dict(k='piano', ru='Пианино', qty=True, u='мин', base=5, step=5, pts=2, max=0)
+    paint = dict(k='paint', ru='Рисование', pts=5, weekdays=[])
+    record = dict(missions=[piano, homework], q={'piano': 15}, c={'devoirs': True, 'seul': True}, pen={})
+    later = '2026-12-08'
+    raw = dict(format='@ui_d0cfd6ca05141f1982c6', version=3, settings={'items': [piano, homework, paint]}, days={TODAY: record, later: deepcopy(record)}, grades={}, events={})
+    with journal(browser, url) as page:
+        restore(page, raw)
+        day(page, TODAY)
+        snapshot = lambda: page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        undo = page.locator('#@ui_9c5f6be9ed8f73313e81')
+        redo = page.get_by_role('button', name='Повторить', exact=True)
+        score = page.locator('#@ui_81a1411694585d571a32 b').first
+        initial = snapshot()
+        page.locator('#@ui_0fdb53fdc03390b555ac').click()
+        page.locator('#@ui_b8a32d22b68d89af013d').fill('Собрать робота')
+        page.locator('#@ui_73532fc9b73d17319c6d').click()
+        expect(undo).to_be_focused()
+        added_key = snapshot()['settings']['items'][-1]['k']
+        page.locator(f'[data-k="{added_key}"]').check()
+        a = (snapshot(), score.inner_text())
+        mission_menu(page, 'devoirs')
+        page.locator('[data-replace-day="devoirs"]').click()
+        page.locator('#@ui_65eb2d37c8d03e80d6c1').get_by_role('button', name=paint['ru'], exact=True).click()
+        page.locator('[data-k="paint"]').check()
+        b = (snapshot(), score.inner_text())
+        mission_menu(page, 'piano')
+        page.locator('[data-remove-day="piano"]').click()
+        expect(undo).to_be_focused()
+        c = (snapshot(), score.inner_text())
+        undo.click()
+        expect(redo).to_be_visible()
+        undo.click()
+        undo.click()
+        expect(undo).to_be_hidden()
+        expect(redo).to_be_focused()
+        assert snapshot() == dict(initial, settings=a[0]['settings'])
+        day(page, later)
+        expect(redo).to_be_hidden()
+        mission_menu(page, 'devoirs')
+        page.locator('[data-remove-day="devoirs"]').click()
+        expect(undo).to_be_focused()
+        undo.click()
+        expect(redo).to_be_focused()
+        day(page, TODAY)
+        page.evaluate("() => {\n          const save=@ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45;window.redoCalls=0;\n          @ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45=async (...args)=>{\n            if(++window.redoCalls===1)throw Error('QA redo write failed');\n            await new Promise(resolve=>window.releaseRedo=resolve);return save(...args);\n          };\n          window.resetRedo=()=>{@ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45=save};\n        }")
+        unchanged = snapshot()
+        redo.click()
+        expect(page.locator('#@ui_8fb8c18f436e8c78418d')).to_contain_text('QA redo write failed')
+        assert snapshot() == unchanged
+        redo.evaluate('b=>{b.click();b.click()}')
+        assert page.evaluate('redoCalls') == 2
+        page.evaluate('releaseRedo();resetRedo()')
+        for index, (expected, points) in enumerate([a, b, c]):
+            if index:
+                redo.click()
+            expect(redo if index < 2 else undo).to_be_focused()
+            assert snapshot() == expected
+            expect(score).to_have_text(points)
+        expect(redo).to_be_hidden()
+        undo.click()
+        expect(redo).to_be_visible()
+        mission_menu(page, 'paint')
+        page.locator('[data-remove-day="paint"]').click()
+        expect(undo).to_be_focused()
+        expect(redo).to_be_hidden()
+        day(page, later)
+        redo.click()
+        expect(redo).to_be_hidden()
+        expect(page.locator('[data-k="devoirs"]')).to_have_count(0)
+        undo.click()
+        expect(redo).to_be_visible()
+        assert snapshot()['days'][later] == initial['days'][later]
+        page.reload()
+        ready(page)
+        day(page, later)
+        expect(redo).to_be_visible()
+        redo.click()
+        expect(redo).to_be_hidden()
+        expect(page.locator('[data-k="devoirs"]')).to_have_count(0)
+        day(page, TODAY)
+        expect(undo).to_be_visible()
+        expect(redo).to_be_hidden()
+        undo.click()
+        expect(redo).to_be_visible()
+        assert snapshot()['days'][TODAY] == b[0]['days'][TODAY]
+        reopened = page.context.new_page()
+        reopened.goto(url)
+        ready(reopened)
+        day(reopened, TODAY)
+        expect(reopened.locator('#@ui_9c5f6be9ed8f73313e81')).to_be_visible()
+        reopened.locator('#@ui_80bb42367e547e0c481a').click()
+        expect(reopened.locator('#@ui_80bb42367e547e0c481a')).to_be_hidden()
+        final = reopened.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        reopened.locator('#@ui_9c5f6be9ed8f73313e81').click()
+        expect(reopened.locator('#@ui_80bb42367e547e0c481a')).to_be_visible()
+        redo.click()
+        expect(page.locator('#@ui_8fb8c18f436e8c78418d')).to_contain_text('другом окне')
+        assert snapshot()['days'][TODAY] == b[0]['days'][TODAY]
+        reopened.locator('#@ui_80bb42367e547e0c481a').click()
+        expect(reopened.locator('#@ui_80bb42367e547e0c481a')).to_be_hidden()
+        assert reopened.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == final
+        reopened.close()
+
+def redo_virtual_day(browser, url):
+    task = dict(k='art', ru='Рисование', pts=2, weekdays=[])
+    later = '2026-12-08'
+    with journal(browser, url) as page:
+        restore(page, dict(format='@ui_d0cfd6ca05141f1982c6', version=3, settings={'items': [task]}, days={}, grades={}, events={}))
+
+        def assign():
+            page.locator('#@ui_0fdb53fdc03390b555ac').click()
+            page.locator('#@ui_65eb2d37c8d03e80d6c1').get_by_role('button', name=task['ru'], exact=True).click()
+
+        def points(value, future=False):
+            page.locator('[data-score-day="art"]').click()
+            page.locator('#@ui_cdabd55cbfa8e752fdc8').fill(str(value))
+            if future:
+                page.locator('#@ui_e62f03b00fba536a3e2e').check()
+            page.locator('#@ui_db66f042abdb59cd33e8').click()
+            expect(page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')).to_be_hidden()
+        undo, redo = (page.locator('#@ui_9c5f6be9ed8f73313e81'), page.locator('#@ui_80bb42367e547e0c481a'))
+        day(page, TODAY)
+        assign()
+        points(7)
+        page.locator('[data-k="art"]').check()
+        original = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')['days'][TODAY]
+        undo.click()
+        expect(redo).to_be_focused()
+        assert TODAY not in page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')['days']
+        page.reload()
+        ready(page)
+        day(page, TODAY)
+        expect(redo).to_be_visible()
+        day(page, later)
+        assign()
+        points(9, future=True)
+        page.locator('[data-repeat-day="art"]').click()
+        page.locator('#@ui_e1ac393ee309d57e97de').get_by_role('button', name='Понедельник').click()
+        page.locator('#@ui_db66f042abdb59cd33e8').click()
+        expect(page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')).to_be_hidden()
+        updated = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        assert updated['settings']['items'][0]['weekdays'] == [1]
+        day(page, TODAY)
+        expect(page.locator('[data-score-day="art"]')).to_have_text('+9')
+        redo.click()
+        expect(undo).to_be_focused()
+        expect(page.locator('[data-k="art"]')).to_be_checked()
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == dict(updated, days=dict(updated['days'], **{TODAY: original}))
+        undo.click()
+        expect(redo).to_be_focused()
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == updated
+
+def undo_sequence(browser, url):
+    homework = dict(k='devoirs', ru='Домашка', pts=3, soloMult=2, weekdays=[1, 3])
+    piano = dict(k='piano', ru='Пианино', qty=True, u='мин', base=5, step=5, pts=2, max=0)
+    paint = dict(k='paint', ru='Рисование', pts=5, weekdays=[])
+    book = dict(k='book', ru='Чтение', pts=2)
+    record = dict(missions=[piano, homework, book], q={'piano': 15}, c={'devoirs': True, 'seul': True, 'book': True}, pen={})
+    later = '2026-12-08'
+    raw = dict(format='@ui_d0cfd6ca05141f1982c6', version=3, settings={'items': [piano, homework, paint, book]}, days={TODAY: record, later: deepcopy(record)}, grades={}, events={})
+    with journal(browser, url) as page:
+        restore(page, raw)
+        day(page, TODAY)
+        snapshot = lambda: page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        before = snapshot()
+        undo = page.locator('#@ui_9c5f6be9ed8f73313e81')
+        score = page.locator('#@ui_81a1411694585d571a32 b').first
+        initial_score = score.inner_text()
+        page.locator('#@ui_0fdb53fdc03390b555ac').click()
+        page.locator('#@ui_b8a32d22b68d89af013d').fill('Построить мост')
+        page.locator('#@ui_73532fc9b73d17319c6d').click()
+        expect(undo).to_be_focused()
+        added = snapshot()
+        mission_menu(page, 'devoirs')
+        page.locator('[data-replace-day="devoirs"]').click()
+        page.locator('#@ui_65eb2d37c8d03e80d6c1').get_by_role('button', name=paint['ru'], exact=True).click()
+        expect(undo).to_be_focused()
+        replaced = snapshot()
+        mission_menu(page, 'piano')
+        page.locator('[data-remove-day="piano"]').click()
+        expect(undo).to_be_focused()
+        day(page, later)
+        expect(undo).to_be_hidden()
+        mission_menu(page, 'book')
+        page.locator('[data-remove-day="book"]').click()
+        expect(undo).to_be_focused()
+        sibling = snapshot()['days'][later]
+        day(page, TODAY)
+        undo.click()
+        expect(page.locator('[data-qk="piano"]')).to_have_value('15')
+        expect(undo).to_be_focused()
+        assert snapshot()['days'][TODAY] == replaced['days'][TODAY]
+        day_options(page)
+        page.once('dialog', lambda d: d.accept())
+        page.locator('#@ui_aaf9b9bfc2dbb60d84df').click()
+        expect(page.locator('#@ui_d5519d3c29a3b2a29be7 [data-mission-menu]')).to_have_count(0)
+        undo.click()
+        expect(undo).to_be_focused()
+        assert snapshot()['days'][TODAY] == replaced['days'][TODAY]
+        page.locator('#@ui_80bb42367e547e0c481a').click()
+        expect(page.locator('#@ui_d5519d3c29a3b2a29be7 [data-mission-menu]')).to_have_count(0)
+        undo.click()
+        expect(undo).to_be_focused()
+        assert snapshot()['days'][TODAY] == replaced['days'][TODAY]
+        page.locator('#@ui_33bfa2a2c55ac2fee2d2').fill('Новая заметка')
+        page.locator('[data-score-day="book"]').click()
+        page.locator('#@ui_cdabd55cbfa8e752fdc8').fill('7')
+        page.locator('#@ui_db66f042abdb59cd33e8').click()
+        expect(page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')).to_be_hidden()
+        locked = snapshot()
+        page.evaluate("() => {\n          const save=@ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45;\n          @ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45=async (...args)=>{@ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45=save;throw Error('QA retry undo')};\n        }")
+        undo.click()
+        expect(page.locator('#@ui_8fb8c18f436e8c78418d')).to_contain_text('QA retry undo')
+        assert snapshot() == locked
+
+        def with_later_edits(day_record):
+            expected = deepcopy(day_record)
+            expected['note'] = 'Новая заметка'
+            next((it for it in expected['missions'] if it['k'] == 'book'))['pts'] = 7
+            return expected
+        undo.click()
+        expect(undo).to_be_focused()
+        expect(page.locator('[data-k="seul"]')).to_be_checked()
+        assert snapshot()['days'][TODAY] == with_later_edits(added['days'][TODAY])
+        undo.click()
+        expect(undo).to_be_hidden()
+        expect(score).to_have_text(str(int(initial_score) + 5))
+        expected = deepcopy(before)
+        expected['days'][TODAY] = with_later_edits(record)
+        expected['settings'] = added['settings']
+        assert snapshot() == dict(expected, days={TODAY: expected['days'][TODAY], later: sibling})
+        day(page, later)
+        undo.click()
+        expect(undo).to_be_hidden()
+        page.reload()
+        ready(page)
+        assert snapshot() == expected
+    with journal(browser, url) as page:
+        day(page, TODAY)
+        before = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        mission_menu(page, 'piano')
+        page.locator('[data-remove-day="piano"]').click()
+        undo = page.locator('#@ui_9c5f6be9ed8f73313e81')
+        expect(undo).to_be_focused()
+        page.locator('#@ui_0fdb53fdc03390b555ac').click()
+        page.locator('#@ui_b8a32d22b68d89af013d').fill('Новая миссия')
+        page.locator('#@ui_73532fc9b73d17319c6d').click()
+        expect(undo).to_be_focused()
+        saved = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        undo.click()
+        expect(undo).to_be_focused()
+        undo.click()
+        expect(undo).to_be_hidden()
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == dict(before, settings=saved['settings'], version=saved['version'])
+
+def undo_day_actions(browser, url):
+    homework = dict(k='devoirs', ru='Домашка', pts=3, soloMult=2, weekdays=[1, 3])
+    piano = dict(k='piano', ru='Пианино', qty=True, u='мин', base=5, step=5, pts=2, max=0)
+    paint = dict(k='paint', ru='Рисование', pts=5, weekdays=[])
+    record = dict(missions=[piano, homework], q={'piano': 15}, c={'devoirs': True, 'seul': True}, pen={}, used=10)
+    later = '2026-12-08'
+    raw = dict(format='@ui_d0cfd6ca05141f1982c6', version=3, settings={'items': [homework, piano, paint]}, days={TODAY: record, later: deepcopy(record), '2026-12-05': {'c': {'devoirs': True}}}, grades={}, events={})
+    with journal(browser, url) as page:
+        restore(page, raw)
+        day(page, TODAY)
+        snapshot = lambda: page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        before = snapshot()
+        undo = page.get_by_role('button', name='Отменить', exact=True)
+        score = page.locator('#@ui_81a1411694585d571a32 b').first
+        initial_points = score.inner_text()
+        mission_menu(page, 'devoirs')
+        page.locator('[data-replace-day="devoirs"]').click()
+        page.locator('#@ui_65eb2d37c8d03e80d6c1').get_by_role('button', name='Рисование', exact=True).click()
+        expect(undo).to_be_focused()
+        expect(score).not_to_have_text(initial_points)
+        day(page, later)
+        expect(undo).to_be_hidden()
+        mission_menu(page, 'piano')
+        page.locator('[data-remove-day="piano"]').click()
+        expect(undo).to_be_visible()
+        day(page, TODAY)
+        expect(undo).to_be_visible()
+        undo.click()
+        expect(undo).to_be_hidden()
+        expect(score).to_have_text(initial_points)
+        expect(page.locator('[data-k="seul"]')).to_be_checked()
+        assert snapshot()['days'][TODAY] == before['days'][TODAY]
+        day(page, later)
+        expect(undo).to_be_visible()
+        page.locator('#@ui_33bfa2a2c55ac2fee2d2').fill('Новая заметка')
+        page.locator('[data-k="seul"]').uncheck()
+        changed = snapshot()
+        page.evaluate("() => {\n          const save=@ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45;window.undoCalls=0;\n          @ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45=async (...args)=>{\n            if(++window.undoCalls===1)throw Error('QA undo write failed');\n            await new Promise(resolve=>window.releaseUndo=resolve);return save(...args);\n          };\n        }")
+        undo.click()
+        expect(page.locator('#@ui_8fb8c18f436e8c78418d')).to_contain_text('QA undo write failed')
+        expect(undo).to_be_visible()
+        assert snapshot() == changed
+        undo.evaluate('b=>{b.click();b.click()}')
+        assert page.evaluate('undoCalls') == 2
+        page.evaluate('releaseUndo()')
+        expect(undo).to_be_hidden()
+        expected = deepcopy(before)
+        expected['days'][later].update(note='Новая заметка')
+        expected['days'][later]['c']['seul'] = False
+        assert snapshot() == expected
+        expect(page.locator('[data-qk="piano"]')).to_have_value('15')
+        page.reload()
+        ready(page)
+        assert snapshot() == expected
+
+def undo_implicit_and_conflict(browser, url):
+    with journal(browser, url) as page:
+        day(page, TODAY)
+        snapshot = lambda: page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        before = snapshot()
+        undo = page.locator('#@ui_9c5f6be9ed8f73313e81')
+        mission_menu(page, 'piano')
+        page.locator('[data-replace-day="piano"]').click()
+        page.locator('#@ui_b8a32d22b68d89af013d').fill('Сложить кораблик')
+        page.locator('#@ui_73532fc9b73d17319c6d').click()
+        expect(undo).to_be_visible()
+        saved = snapshot()
+        template, = [it for it in saved['settings']['items'] if it['ru'] == 'Сложить кораблик']
+        assert template['weekdays'] == []
+        undo.click()
+        expect(undo).to_be_hidden()
+        expected = deepcopy(before)
+        expected['settings'] = saved['settings']
+        expected['version'] = saved['version']
+        assert snapshot() == expected
+        mission_menu(page, 'piano')
+        page.locator('[data-remove-day="piano"]').click()
+        expect(undo).to_be_visible()
+        other = page.context.new_page()
+        other.goto(url)
+        ready(other)
+        day(other, TODAY)
+        other.locator('#@ui_33bfa2a2c55ac2fee2d2').fill('Сохранено в другом окне')
+        other.evaluate('@ui_43b7c75d56f02a885fd7.flush()')
+        newer = snapshot()
+        undo.click()
+        expect(page.locator('#@ui_8fb8c18f436e8c78418d')).to_contain_text('другом окне')
+        assert snapshot() == newer
+        other.close()
+    legacy = {'q': {'piano': 17}, 'note': 'Старая запись'}
+    with journal(browser, url, days={TODAY: legacy}) as page:
+        day(page, TODAY)
+        before = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        day_options(page)
+        clear = page.locator('#@ui_aaf9b9bfc2dbb60d84df')
+        with page.expect_event('dialog', lambda d: 'Убрать все миссии' in d.message):
+            page.once('dialog', lambda d: d.dismiss())
+            clear.click()
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == before
+        page.once('dialog', lambda d: d.accept())
+        clear.click()
+        undo = page.locator('#@ui_9c5f6be9ed8f73313e81')
+        expect(undo).to_be_visible()
+        undo.click()
+        expect(undo).to_be_hidden()
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == before
+
+def first_day_and_conflict(browser, url):
+    with journal(browser, url) as page:
+        day(page, TODAY)
+        before = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        mission_menu(page, 'piano')
+        page.locator('[data-replace-day="piano"]').click()
+        choice = page.locator('#@ui_e996ad33d9e5ee7c3150 button').first
+        suggestion = choice.get_attribute('aria-label')
+        page.evaluate("() => {\n          const save=@ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45;\n          @ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45=async (...args)=>{\n            @ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45=save;throw Error('QA read-only');\n          };\n        }")
+        choice.click()
+        expect(page.locator('#@ui_8fb8c18f436e8c78418d')).to_contain_text('QA read-only')
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == before
+        expect(choice).to_be_focused()
+        choice.click()
+        expect(page.locator('#@ui_8fb8c18f436e8c78418d')).to_contain_text(suggestion)
+        after = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        assert after['settings'] == before['settings'] and list(after['days']) == [TODAY]
+        plan = after['days'][TODAY]['missions']
+        assert sum((it['ru'] == suggestion for it in plan)) == 1 and all((it['k'] != 'piano' for it in plan))
+        mission_menu(page)
+        remove = page.locator('[data-remove-day]').first
+        other = page.context.new_page()
+        other.goto(url)
+        ready(other)
+        day(other, TODAY)
+        other.locator('#@ui_33bfa2a2c55ac2fee2d2').fill('Новая запись в другом окне')
+        other.evaluate('@ui_43b7c75d56f02a885fd7.flush()')
+        current = other.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        remove.click()
+        expect(page.locator('#@ui_8fb8c18f436e8c78418d')).to_contain_text('другом окне')
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == current
+        other.close()
+
+def score_scope(browser, url):
+    template = dict(k='book', ru='Чтение', pts=2, qty=True, u='стр.', base=5, step=1, max=0, weekdays=[1])
+    dated = dict(k='book', ru='Моя книга', pts=3, qty=True, u='глав', base=2, step=1, max=0)
+    past, future, next_monday = ('2026-12-05', '2026-12-08', '2026-12-14')
+    recorded = dict(missions=[dated], q={'book': 4}, note='Сохранить', used=10)
+    fixture = dict(format='@ui_d0cfd6ca05141f1982c6', version=3, settings={'items': [template], 'rate': 12}, grades={}, events={}, days={past: {'q': {'book': 10}}, TODAY: deepcopy(recorded), future: deepcopy(recorded)})
+    with journal(browser, url) as page:
+        restore(page, fixture)
+        day(page, TODAY)
+        snapshot = lambda: page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        initial = snapshot()
+        score = page.locator('[data-score-day="book"]')
+        pts, save = (page.locator('#@ui_cdabd55cbfa8e752fdc8'), page.locator('#@ui_db66f042abdb59cd33e8'))
+        expect(score).to_have_text('+6')
+        score.click()
+        expect(pts).to_have_value('3')
+        expect(page.locator('#@ui_d7d6f1d6b0cd31be4b59')).to_contain_text('2 глав')
+        expect(page.locator('#@ui_1564aaca5c6647d87f5b')).to_be_checked()
+        expect(page.locator('#@ui_c98411f3a1289251b04c')).to_be_hidden()
+        pts.fill('8')
+        page.locator('#@ui_e62f03b00fba536a3e2e').check()
+        page.locator('#@ui_7d47f3a9e0d78e81dce2').click()
+        assert snapshot() == initial
+        score.click()
+        expect(page.locator('#@ui_1564aaca5c6647d87f5b')).to_be_checked()
+        pts.fill('0')
+        save.click()
+        expect(page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')).to_be_hidden()
+        expected = deepcopy(initial)
+        expected['days'][TODAY]['missions'][0]['pts'] = 0
+        assert snapshot() == expected
+        score.click()
+        pts.fill('4.5')
+        page.locator('#@ui_e62f03b00fba536a3e2e').check()
+        page.evaluate("() => {\n          const save=@ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45;window.calls=0;\n          @ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45=async (...args)=>{\n            if(++calls===1)throw Error('QA disk full');\n            await new Promise(resolve=>window.finish=resolve);return save(...args);\n          };\n        }")
+        save.click()
+        expect(page.locator('#@ui_af2bf5b78365e76bd7bd')).to_contain_text('QA disk full')
+        assert snapshot() == expected
+        expect(pts).to_have_value('4.5')
+        expect(page.locator('#@ui_e62f03b00fba536a3e2e')).to_be_checked()
+        save.evaluate('b=>{b.click();b.click()}')
+        assert page.evaluate('calls') == 2
+        page.evaluate('finish()')
+        expect(page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')).to_be_hidden()
+        expected['days'][TODAY]['missions'][0]['pts'] = 4.5
+        expected['settings'].update(items=[dict(template, pts=4.5)], legacyMissionItems=[template], legacyMissionSoloMult=2)
+        assert snapshot() == expected
+        expect(score).to_have_text('+9')
+        page.reload()
+        ready(page)
+        day(page, past)
+        score.click()
+        expect(pts).to_have_value('2')
+        page.locator('#@ui_7d47f3a9e0d78e81dce2').click()
+        day(page, future)
+        score.click()
+        expect(pts).to_have_value('3')
+        page.locator('#@ui_7d47f3a9e0d78e81dce2').click()
+        day(page, next_monday)
+        score.click()
+        expect(pts).to_have_value('4.5')
+        expect(page.locator('#@ui_d7d6f1d6b0cd31be4b59')).to_contain_text('5 стр.')
+        page.locator('#@ui_7d47f3a9e0d78e81dce2').click()
+        day(page, '2026-12-15')
+        expect(score).to_have_count(0)
+        assert snapshot() == expected
+
+def score_draft_and_details(browser, url):
+    template = dict(k='walk', ru='Прогулка', pts=2, weekdays=[1, 3])
+    with journal(browser, url) as page:
+        restore(page, dict(format='@ui_d0cfd6ca05141f1982c6', version=3, settings={'items': [template]}, days={}, events={}, grades={}))
+        tab(page, 'reglages')
+        group = page.locator('[data-g="missions"]')
+        group.locator('summary').click()
+        group.locator('[data-mission="walk"][data-mission-weekday="4"]').click()
+        day(page, TODAY)
+        mission_menu(page, 'walk')
+        page.locator('[data-edit-day="walk"]').click()
+        page.locator('#@ui_c98411f3a1289251b04c').fill('До парка')
+        page.locator('#@ui_cdabd55cbfa8e752fdc8').fill('6')
+        page.locator('#@ui_e62f03b00fba536a3e2e').check()
+        page.locator('#@ui_db66f042abdb59cd33e8').click()
+        expect(page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')).to_be_hidden()
+        saved = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        assert saved['settings']['items'] == [dict(template, pts=6)]
+        assert saved['days'][TODAY]['missions'][0]['ru'] == 'До парка'
+        tab(page, 'reglages')
+        page.locator('#@ui_ce77a1efa486446f1885').click()
+        expect(page.locator('#@ui_2f04c373c8a74073b688')).to_be_hidden()
+        current = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        assert current['settings']['items'] == [dict(template, pts=6, weekdays=[1, 3, 4])]
+        group.locator('[data-mg="walk"]').click()
+        page.locator('#@ui_cdabd55cbfa8e752fdc8').fill('8')
+        page.locator('#@ui_db66f042abdb59cd33e8').click()
+        day(page, TODAY)
+        page.locator('[data-score-day="walk"]').click()
+        page.locator('#@ui_cdabd55cbfa8e752fdc8').fill('9')
+        page.locator('#@ui_e62f03b00fba536a3e2e').check()
+        page.locator('#@ui_db66f042abdb59cd33e8').click()
+        expect(page.locator('#@ui_af2bf5b78365e76bd7bd')).to_contain_text('несохранённое изменение')
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == current
+        page.locator('#@ui_1564aaca5c6647d87f5b').check()
+        page.locator('#@ui_db66f042abdb59cd33e8').click()
+        expect(page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')).to_be_hidden()
+        tab(page, 'reglages')
+        page.locator('#@ui_ce77a1efa486446f1885').click()
+        expect(page.locator('#@ui_2f04c373c8a74073b688')).to_be_hidden()
+        final = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        assert final['settings']['items'][0]['pts'] == 8 and final['days'][TODAY]['missions'][0]['pts'] == 9
+
+def score_orphan_and_conflict(browser, url):
+    old = dict(k='dated', ru='Помочь в саду', pts=2, chosen=True)
+    with journal(browser, url, days={TODAY: {'missions': [old], 'c': {'dated': True}}}) as page:
+        day(page, TODAY)
+        badge = page.locator('[data-score-day="dated"]')
+        badge.click()
+        page.locator('#@ui_cdabd55cbfa8e752fdc8').fill('7')
+        page.locator('#@ui_e62f03b00fba536a3e2e').check()
+        page.locator('#@ui_db66f042abdb59cd33e8').click()
+        expect(page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')).to_be_hidden()
+        saved = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        entry, = [it for it in saved['settings']['items'] if it['ru'] == old['ru']]
+        assert entry == dict(k='dated', ru=old['ru'], pts=7, weekdays=[])
+        assert saved['days'][TODAY] == {'missions': [dict(old, pts=7)], 'c': {'dated': True}}
+        badge.click()
+        second = page.context.new_page()
+        second.goto(url)
+        ready(second)
+        day(second, TODAY)
+        second.locator('#@ui_33bfa2a2c55ac2fee2d2').fill('Другая запись')
+        second.evaluate('@ui_43b7c75d56f02a885fd7.flush()')
+        durable = second.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        page.locator('#@ui_cdabd55cbfa8e752fdc8').fill('5')
+        page.locator('#@ui_e62f03b00fba536a3e2e').check()
+        page.locator('#@ui_db66f042abdb59cd33e8').click()
+        expect(page.locator('#@ui_af2bf5b78365e76bd7bd')).to_contain_text('другом окне')
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()') == durable
+        second.close()
+    shared = dict(k='garden', ru='Помочь в саду', pts=4, weekdays=[6], off=True)
+    with journal(browser, url) as page:
+        restore(page, dict(format='@ui_d0cfd6ca05141f1982c6', version=3, settings={'items': [shared]}, days={TODAY: {'missions': [dict(old, ru='ПОМОЧЬ  В САДУ')], 'c': {'dated': True}}}, events={}, grades={}))
+        day(page, TODAY)
+        page.locator('[data-score-day="dated"]').click()
+        page.locator('#@ui_cdabd55cbfa8e752fdc8').fill('5')
+        page.locator('#@ui_e62f03b00fba536a3e2e').check()
+        page.locator('#@ui_db66f042abdb59cd33e8').click()
+        expect(page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')).to_be_hidden()
+        saved = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        assert saved['settings']['items'] == [dict(shared, pts=5)]
+        assert saved['days'][TODAY] == {'missions': [dict(old, ru='ПОМОЧЬ  В САДУ', pts=5)], 'c': {'dated': True}}
+
+if __name__ == "__main__":
+    with ThreadingHTTPServer(("127.0.0.1",0),partial(QuietHandler,directory=sys.argv[1])) as server:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        url=f"http://127.0.0.1:{server.server_port}"
+        with sync_playwright() as pw, pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH")) as browser:
+            quantities(browser, url)
+            disabled_quantity(browser, url)
+            order(browser, url)
+            day_actions(browser, url)
+            create_replacement(browser, url)
+            redo_sequence(browser, url)
+            redo_virtual_day(browser, url)
+            undo_sequence(browser, url)
+            undo_day_actions(browser, url)
+            undo_implicit_and_conflict(browser, url)
+            first_day_and_conflict(browser, url)
+            score_scope(browser, url)
+            score_draft_and_details(browser, url)
+            score_orphan_and_conflict(browser, url)

@@ -1,0 +1,42 @@
+BRIDGE = 'window.Capacitor={isNativePlatform:()=>false,Plugins:{FamilyTools:{shareInstall:()=>{throw Error()}}}}'
+import json, os, re, sys, threading
+from copy import deepcopy
+from datetime import datetime, timezone
+from functools import partial
+from http.server import ThreadingHTTPServer
+from playwright.sync_api import expect, sync_playwright
+from alignment import SCAN
+from support import (QuietHandler, TODAY, day, day_options, export, journal,
+    mission_menu, ready, tab, add, restore, details, edit_fields, WISH, PROMISE,
+    STEPS, name_child, pick, navigate)
+def page_for(browser, url, lang='ru'):
+    p = browser.new_page(locale=lang, viewport={'width': 320, 'height': 700})
+    p.set_default_timeout(4000)
+    p.add_init_script(BRIDGE)
+    p.goto(url)
+    ready(p)
+    expect(p.locator('#@ui_56ed9641b4835749adc5')).to_be_visible()
+    return p
+
+def check_guide_layout(browser, url):
+    for lang in ('ru', 'en', 'fr'):
+        for scheme in ('light', 'dark'):
+            page = page_for(browser, url, lang)
+            page.emulate_media(color_scheme=scheme)
+            page.add_style_tag(content='html{font-size:125% !important}')
+            guide = page.locator('#@ui_56ed9641b4835749adc5')
+            for role in (0, 1):
+                guide.locator('button').nth(role).click()
+                expect(guide.locator('ol > li')).to_have_count(3)
+                assert guide.evaluate('el => el.scrollWidth <= el.clientWidth')
+                guide.locator('button').last.click()
+                expect(guide.locator('ol')).to_have_count(0)
+                expect(guide.locator('.spot')).to_be_visible()
+            page.close()
+
+if __name__ == "__main__":
+    with ThreadingHTTPServer(("127.0.0.1",0),partial(QuietHandler,directory=sys.argv[1])) as server:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        url=f"http://127.0.0.1:{server.server_port}"
+        with sync_playwright() as pw, pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH")) as browser:
+            check_guide_layout(browser, url)

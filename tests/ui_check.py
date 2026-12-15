@@ -1,5 +1,6 @@
 """Run reviewed UI scenarios against the latest signed public package."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -17,6 +18,19 @@ CASES = sorted(
     if path.name != "support.py.in"
 )
 require(CASES and all(re.fullmatch("[a-z_]+", case) for case in CASES), "Invalid case list")
+
+
+def schedule(cases, durations):
+    # Both jobs use the same reviewed history. New cases start at the median.
+    weights = sorted(durations.values())
+    fallback = weights[len(weights) // 2] if weights else 1
+    groups = [[], []]
+    totals = [0, 0]
+    for case in sorted(cases, key=lambda n: (-durations.get(n, fallback), n)):
+        index = totals.index(min(totals))
+        groups[index].append(case)
+        totals[index] += durations.get(case, fallback)
+    return groups
 
 
 def prepare(work):
@@ -55,7 +69,14 @@ def main():
         verify()
         tests, web = prepare(work)
         failures = []
-        for case in CASES:
+        selected = CASES
+        shard = os.getenv("UI_SHARD")
+        if shard is not None:
+            require(shard in ("0", "1"), "Invalid shard")
+            history = json.loads((HERE / "ui-duration.json").read_text())
+            selected = schedule(CASES, history)[int(shard)]
+        started = time.monotonic()
+        for case in selected:
             start = time.monotonic()
             try:
                 result = subprocess.run(
@@ -74,6 +95,10 @@ def main():
                 failures.append(case)
             print(case, "pass" if ok else "fail", round(time.monotonic() - start, 1), "s", flush=True)
         require(not failures, "Failed checks: " + ", ".join(failures))
+        elapsed = round(time.monotonic() - started, 1)
+        if os.getenv("GITHUB_STEP_SUMMARY"):
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                print(f"Passed {len(selected)} scenarios in {elapsed} s", file=summary)
         print("UI-SHA256", hashlib.sha256((work / "new.apk").read_bytes()).hexdigest())
 
 
