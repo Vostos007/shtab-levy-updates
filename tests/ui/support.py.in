@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import SimpleHTTPRequestHandler
@@ -48,6 +49,25 @@ def enable_play(page):
     page.locator('#@ui_4ee7695c43a3c829d43a').click()
     expect(page.locator('#@ui_4b5af442229cf356a686')).to_be_visible()
 
+def day(page, date):
+    tab(page, 'jour')
+    page.locator('#@ui_305b998e7ec1b6146f4f').fill(date)
+
+def export(page):
+    tab(page, 'reglages')
+    with page.expect_download() as downloaded:
+        page.locator('#@ui_2e34441a19f27aea286b').click()
+    assert downloaded.value.suggested_filename == 'PinkyDo-backup.json'
+    return json.loads(Path(downloaded.value.path()).read_text())
+
+def stamped(page, data):
+    return dict(data, createdAt=page.evaluate('new Date().toISOString()'))
+
+def mission_menu(page, key=None):
+    button = page.locator('[data-mission-menu]').first if key is None else page.locator(f'[data-mission-menu="{key}"]')
+    if button.get_attribute('aria-expanded') == 'false':
+        button.click()
+
 WISH = 'Научиться кататься на коньках'
 
 PROMISE = 'Вместе пойдём на каток'
@@ -79,5 +99,43 @@ def add(page, wish=WISH, promise=PROMISE, steps=STEPS):
     expect(page.locator('#@ui_189b371de5e6e4cef910')).to_be_hidden()
     details(page)
 
+def restore(page, data, success=True):
+    tab(page, 'reglages')
+    page.locator('#@ui_00117aed39a9c7e1ef6f').set_input_files({'name': 'journal.json', 'mimeType': 'application/json', 'buffer': json.dumps(data).encode()})
+    status = page.locator('#@ui_5f28a69aed306a9bea9a')
+    if success:
+        expect(page.locator('#@ui_59165a10beb50c1fbddf')).to_have_text('Есть' if data.get('missionHistory') else 'Нет')
+        page.get_by_role('button', name='Восстановить', exact=True).click()
+        expect(status).to_contain_text('Копия загружена')
+    else:
+        expect(status).to_contain_text('семейных целей')
+    tab(page, 'jour')
+
+def goal_snap(page):
+    return page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+
+def navigate(p, locator):
+    with p.expect_navigation():
+        locator.click()
+    ready(p)
+
+def name_child(p, name, create=False):
+    p.locator('#@ui_10910087de24bfcabe85').click()
+    p.locator('#@ui_5a2571520c6265968af1').fill(name)
+    navigate(p, p.locator('#@ui_0b9d87829f72f4bb8851' if create else '#@ui_21f83dbe62f6f9675734'))
+    expect(p.locator('#@ui_ccb632d6074d914b34f9')).to_have_text(name)
+
+def pick(p, name):
+    p.locator('#@ui_10910087de24bfcabe85').click()
+    navigate(p, p.locator('#@ui_d8a13ec38d15d82d319b').get_by_text(name, exact=True))
+    expect(p.locator('#@ui_ccb632d6074d914b34f9')).to_have_text(name)
+
 def snap(p):
     return p.evaluate('@ui_43b7c75d56f02a885fd7.snapshot({withHistory:true})')
+
+def create_from_day(page, name):
+    planner(page)
+    page.get_by_label('Найти или создать миссию', exact=True).fill(name)
+    page.locator('#@ui_73532fc9b73d17319c6d').click()
+    expect(page.locator('#@ui_65eb2d37c8d03e80d6c1')).to_be_hidden()
+    expect(page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')).to_be_hidden()

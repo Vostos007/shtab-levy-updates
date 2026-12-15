@@ -1,0 +1,753 @@
+"""Verify daily assignments, weekly defaults and backup compatibility in isolated journals."""
+import os
+import re
+import sys
+import threading
+from copy import deepcopy
+from functools import partial
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+from playwright.sync_api import expect, sync_playwright
+
+from support import add as add_goal, restore
+from support import QuietHandler, TODAY, day, export, stamped, journal, mission_menu, planner, ready, tab
+
+ARTIFACTS = Path('.agent/artifacts/week-116')
+TUESDAY = '2026-12-08'
+WEDNESDAY = '2026-12-09'
+SATURDAY = '2026-12-12'
+CUSTOM = 'Нарисовать обложку альбома'
+
+
+def snapshot(page):
+    return page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+
+
+def keys(page):
+    return page.locator('#@ui_d5519d3c29a3b2a29be7 [data-mission-menu]').evaluate_all('els => els.map(el => el.dataset.missionMenu)')
+
+
+def settings(page):
+    tab(page, 'reglages')
+    expect(page.locator('#@ui_3de522d5ced263d7de8d')).to_be_visible()
+    group = page.locator('details[data-g="missions"]')
+    if not group.evaluate('el => el.open'):
+        group.locator('summary').click()
+    return group
+
+
+def weekdays(row):
+    buttons = row.locator('button[data-mission-weekday]')
+    expect(buttons).to_have_count(7)
+    return buttons.evaluate_all('''buttons => buttons.filter(b => b.getAttribute('aria-pressed') === 'true')
+        .map(b => Number(b.dataset.missionWeekday)).sort()''')
+
+
+def create_from_day(page, name):
+    planner(page)
+    page.get_by_label('Найти или создать миссию', exact=True).fill(name)
+    page.locator('#@ui_73532fc9b73d17319c6d').click()
+    expect(page.locator('#@ui_65eb2d37c8d03e80d6c1')).to_be_hidden()
+    expect(page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')).to_be_hidden()
+
+
+def assign(page, title):
+    planner(page)
+    option = page.locator('#@ui_65eb2d37c8d03e80d6c1').get_by_role('button', name=title, exact=True)
+    expect(option).to_have_count(1)
+    option.click()
+    expect(page.locator('#@ui_d5519d3c29a3b2a29be7')).to_contain_text(title)
+    expect(page.locator('#@ui_65eb2d37c8d03e80d6c1')).to_be_hidden()
+    planner(page)
+    expect(option).to_have_count(0)
+    expect(page.locator('#@ui_2cc7ae2bb54d6d403e42')).to_contain_text(title)
+    page.locator('#@ui_0fdb53fdc03390b555ac').click()
+
+
+def undo_additions(browser, url):
+    walk = dict(k='walk', ru='Прогулка', pts=2, qty=True, u='мин', base=5, step=5, max=0, weekdays=[2])
+    recorded = {TODAY: {'missions': [], 'q': {'walk': 10}, 'note': 'Запись дня'},
+                TUESDAY: {'missions': [walk], 'q': {'walk': 30}}}
+    with journal(browser, url) as page:
+        restore(page, dict(format='@ui_d0cfd6ca05141f1982c6', version=3, settings={'items': [walk]},
+                           days=recorded, grades={}, events={}))
+        day(page, TODAY)
+        before = snapshot(page)
+        undo = page.locator('#@ui_9c5f6be9ed8f73313e81')
+        assign(page, walk['ru'])
+        expect(undo).to_be_visible()
+        assert snapshot(page)['settings'] == before['settings']
+        page.locator('[data-qk="walk"]').fill('25')
+        day(page, WEDNESDAY)
+        expect(undo).to_be_hidden()
+        create_from_day(page, CUSTOM)
+        expect(undo).to_be_focused()
+        saved = snapshot(page)
+        created, = [it for it in saved['settings']['items'] if it['ru'] == CUSTOM]
+        assert created['weekdays'] == []
+        assert saved['settings']['items'] == before['settings']['items'] + [created]
+        checkbox = page.locator('[data-k="'+created['k']+'"]')
+        checkbox.check()
+        undo.click()
+        expect(undo).to_be_hidden()
+        assert WEDNESDAY not in snapshot(page)['days']
+        day(page, TODAY)
+        expect(undo).to_be_visible()
+        page.locator('#@ui_33bfa2a2c55ac2fee2d2').fill('Новая заметка')
+        undo.click()
+        expect(undo).to_be_hidden()
+        expected = deepcopy(before)
+        expected['days'][TODAY]['note'] = 'Новая заметка'
+        expected['settings'] = saved['settings']
+        assert snapshot(page) == expected
+        day(page, WEDNESDAY)
+        create_from_day(page, CUSTOM.upper())
+        undo.click()
+        expect(undo).to_be_hidden()
+        page.reload(); ready(page)
+        assert snapshot(page) == expected
+    with journal(browser, url) as page:
+        day(page, TODAY)
+        before = snapshot(page)
+        planner(page)
+        page.locator('#@ui_e996ad33d9e5ee7c3150 button').first.click()
+        undo = page.locator('#@ui_9c5f6be9ed8f73313e81')
+        expect(undo).to_be_focused()
+        saved = snapshot(page)
+        undo.click()
+        expect(undo).to_be_hidden()
+        assert snapshot(page) == dict(before, settings=saved['settings'], version=saved['version'])
+    print('PASS undo existing, new and suggested assignments with complete dated history and catalog preserved')
+
+
+def fresh_schedule(browser, url):
+    with journal(browser, url) as page:
+        before = snapshot(page)
+        assert before['days'] == {} and before['settings'] is None
+        week = [(f'2026-12-{n:02d}', ['devoirs', 'piano'] if n <= 11 else ['piano'])
+                for n in range(7, 14)]
+        for date, expected in week:
+            day(page, date)
+            assert keys(page) == expected, (date, keys(page))
+        planner(page)
+        expect(page.locator('#@ui_9590ce85999512c1f476')).to_have_text('Каталог миссий')
+        expect(page.locator('#@ui_e996ad33d9e5ee7c3150 [data-idea]').first).to_be_visible()
+        assert snapshot(page) == before
+        day(page, TODAY)
+        page.locator('[data-k="devoirs"]').check()
+        record = snapshot(page)['days'][TODAY]
+        assert [item['k'] for item in record['missions']] == ['devoirs', 'piano']
+        assert record['c']['devoirs'] is True
+        day(page, SATURDAY)
+        page.locator('#@ui_33bfa2a2c55ac2fee2d2').fill('Отметка за субботу')
+        assert [item['k'] for item in snapshot(page)['days'][SATURDAY]['missions']] == ['piano']
+    print('PASS clean seven-day schedule, read-only catalog and first-write snapshots')
+
+
+def catalog_and_day(browser, url):
+    with journal(browser, url) as page:
+        day(page, TODAY)
+        create_from_day(page, CUSTOM)
+        created = snapshot(page)
+        template, = [item for item in created['settings']['items'] if item['ru'] == CUSTOM]
+        assert template['weekdays'] == [] and template['pts'] == 1
+        key = template['k']
+        assert keys(page).count(key) == 1
+        planner(page)
+        expect(page.locator('#@ui_65eb2d37c8d03e80d6c1').get_by_role('button',name=CUSTOM,exact=True)).to_have_count(0)
+        settings(page).locator(f'[data-mg="{key}"]').click()
+        page.locator('#@ui_cdabd55cbfa8e752fdc8').fill('3')
+        page.locator('#@ui_db66f042abdb59cd33e8').click()
+        page.locator('#@ui_ce77a1efa486446f1885').click()
+        expect(page.locator('#@ui_2f04c373c8a74073b688')).to_be_hidden()
+        template, = [item for item in snapshot(page)['settings']['items'] if item['k']==key]
+        assert template['ru']==CUSTOM and template['pts']==3 and template['weekdays']==[]
+        day(page, TUESDAY)
+        assert key not in keys(page)
+        planner(page)
+        expect(page.locator('#@ui_e996ad33d9e5ee7c3150')).to_contain_text(CUSTOM)
+        assign(page, CUSTOM)
+        assert keys(page).count(key) == 1
+        assert next(it['pts'] for it in snapshot(page)['days'][TUESDAY]['missions'] if it['k']==key)==3
+        mission_menu(page, key)
+        page.locator(f'[data-edit-day="{key}"]').click()
+        page.locator('#@ui_c98411f3a1289251b04c').fill('Раскрасить готовую обложку')
+        page.locator('#@ui_cdabd55cbfa8e752fdc8').fill('5')
+        page.locator('#@ui_db66f042abdb59cd33e8').click()
+        page.locator(f'[data-k="{key}"]').check()
+        expect(page.locator('#@ui_81a1411694585d571a32')).to_contain_text('дела 5')
+        edited = snapshot(page)
+        assert [item for item in edited['settings']['items'] if item['k'] == key] == [template]
+        first, = [item for item in edited['days'][TODAY]['missions'] if item['k'] == key]
+        assert (first['ru'], first['pts']) == (CUSTOM, 1)
+        day(page, WEDNESDAY)
+        assert key not in keys(page)
+        planner(page)
+        selects = page.locator('#@ui_65eb2d37c8d03e80d6c1')
+        expect(selects.get_by_role('button',name=CUSTOM,exact=True)).to_have_count(1)
+        expect(selects.get_by_role('button',name='Раскрасить готовую обложку',exact=True)).to_have_count(0)
+        expect(selects.get_by_role('button',name='Дело по дому',exact=True)).to_be_visible()
+        for width in (320, 390):
+            page.set_viewport_size({'width':width, 'height':844})
+            assert page.evaluate('document.documentElement.scrollWidth') == width
+            box = selects.bounding_box()
+            assert box and 0 <= box['x'] < box['x'] + box['width'] <= width + 1
+        page.locator('#@ui_65eb2d37c8d03e80d6c1').evaluate('el => el.scrollIntoView({block:"start"})')
+        ARTIFACTS.mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(ARTIFACTS/'ui-catalog.png'), animations='disabled')
+        legacy = snapshot(page)
+        without_goals = export(page)
+        assert legacy['version'] == 3 and without_goals['version'] == 4 and not without_goals.get('familyGoals')
+        assert set(without_goals['missionHistory']) == {TODAY, TUESDAY}
+        add_goal(page, 'Сыграть песню вместе', 'Запишем песню в выходной', ['Выбрать мелодию'])
+        backup = export(page)
+        assert backup['version'] == 4 and backup['missionHistory'] == without_goals['missionHistory']
+        assert backup['familyGoals'][0]['wish'] == 'Сыграть песню вместе'
+    with journal(browser, url) as fresh:
+        restore(fresh, legacy)
+        assert snapshot(fresh) == legacy and export(fresh) == stamped(fresh,legacy)
+    with journal(browser, url) as fresh:
+        restore(fresh, without_goals)
+        assert snapshot(fresh) == legacy and export(fresh) == without_goals
+    with journal(browser, url) as fresh:
+        restore(fresh, backup)
+        assert export(fresh) == backup
+        day(fresh, TUESDAY)
+        expect(fresh.locator(f'[data-k="{key}"]')).to_be_checked()
+        expect(fresh.locator('#@ui_81a1411694585d571a32')).to_contain_text('дела 5')
+    print('PASS one reusable catalog item, local daily edits, suggestions, assignment, v3 restore and mobile layout')
+
+
+def old_templates(browser, url):
+    items = [
+        {'k':'devoirs', 'ru':'Уроки', 'pts':2}, {'k':'piano', 'ru':'Пианино', 'pts':1},
+        {'k':'maison', 'ru':'Дело по дому', 'pts':4},
+    ]
+    recorded = {'2026-12-05':{'c':{'maison':True}}, '2026-12-06':{'missions':[], 'note':'Свободный день'}}
+    with journal(browser, url, settings={'items':items}, days=recorded) as page:
+        original = snapshot(page)
+        all_ids = [item['k'] for item in items]
+        day(page, SATURDAY)
+        assert keys(page) == all_ids
+        group = settings(page)
+        row = group.locator('[data-schedule="maison"]')
+        assert weekdays(row) == list(range(7))
+        row.locator('[data-mission-weekday="1"]').click()
+        expect(page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')).to_be_hidden()
+        assert weekdays(row) == [0,2,3,4,5,6]
+        page.locator('#@ui_076225fd7da97a0a78d4').click()
+        expect(page.locator('#@ui_2f04c373c8a74073b688')).to_be_visible()
+        assert snapshot(page) == original
+        tab(page, 'jour')
+        assert keys(page) == all_ids
+        tab(page, 'reglages')
+        page.locator('#@ui_d85c06e67e3c767f747f').click()
+        assert snapshot(page) == original
+        group = settings(page)
+        group.locator('#@ui_076225fd7da97a0a78d4').click()
+        assert weekdays(row) == []
+        expect(row).to_contain_text(re.compile('только вручную', re.I))
+        tuesday = row.locator('[data-mission-weekday="2"]')
+        tuesday.click()
+        expect(tuesday).to_be_focused()
+        assert weekdays(row) == [2]
+        homework = group.locator('[data-schedule="devoirs"]')
+        homework.locator('[data-mission-weekday="3"]').click()
+        assert weekdays(homework) == [1,2,4,5]
+        assert snapshot(page) == original
+        for width in (320, 390):
+            page.set_viewport_size({'width':width, 'height':844})
+            boxes = row.locator('button[data-mission-weekday]').evaluate_all(
+                'buttons => buttons.map(b => [b.getBoundingClientRect().left, b.getBoundingClientRect().right,b.getBoundingClientRect().height,b.offsetTop])')
+            assert all(0 <= left < right <= width + 1 and right-left>=47.9 and height>=48 for left,right,height,top in boxes)
+            assert len({top for _,_,_,top in boxes}) == (1 if width == 390 else 2)
+        ARTIFACTS.mkdir(parents=True, exist_ok=True)
+        row.scroll_into_view_if_needed()
+        page.screenshot(path=str(ARTIFACTS/'ui-weekdays.png'), animations='disabled')
+        page.locator('#@ui_ce77a1efa486446f1885').click()
+        expect(page.locator('#@ui_2f04c373c8a74073b688')).to_be_hidden()
+        saved = snapshot(page)
+        assert saved['days'] == recorded
+        legacy_piano = dict(items[1],qty=True,u='мин',base=10,step=5,max=0)
+        assert saved['settings']['legacyMissionItems'] == [items[0],legacy_piano,items[2]]
+        stored = {it['k']:it for it in saved['settings']['items']}
+        assert stored['maison']['weekdays'] == [2] and set(stored['devoirs']['weekdays']) == {1,2,4,5}
+        day(page,WEDNESDAY)
+        assert keys(page) == ['piano']
+        group=settings(page)
+        group.locator('[data-mg="maison"]').click()
+        page.locator('#@ui_cdabd55cbfa8e752fdc8').fill('9')
+        page.locator('#@ui_db66f042abdb59cd33e8').click()
+        page.locator('#@ui_ce77a1efa486446f1885').click()
+        expect(page.locator('#@ui_2f04c373c8a74073b688')).to_be_hidden()
+        page.reload()
+        ready(page)
+        for date, expected in [(TODAY,['devoirs','piano']), (TUESDAY,all_ids),
+                               (SATURDAY,['piano']), ('2026-12-06',[])]:
+            day(page, date)
+            assert keys(page) == expected, (date, keys(page))
+        day(page, '2026-12-05')
+        expect(page.locator('[data-k="maison"]')).to_be_checked()
+        expect(page.locator('#@ui_81a1411694585d571a32')).to_contain_text('дела 4')
+    with journal(browser, url, days={'2026-12-05':{'c':{'maison':True}, 'q':{'sport':60}}}) as page:
+        day(page, '2026-12-05')
+        expect(page.locator('[data-k="maison"]')).to_be_checked()
+        expect(page.locator('[data-qk="sport"]')).to_have_value('60')
+        expect(page.locator('#@ui_81a1411694585d571a32')).to_contain_text('дела 3')
+        group = settings(page)
+        group.locator('[data-mg="maison"]').click()
+        page.locator('#@ui_cdabd55cbfa8e752fdc8').fill('11')
+        page.locator('#@ui_db66f042abdb59cd33e8').click()
+        page.locator('#@ui_ce77a1efa486446f1885').click()
+        expect(page.locator('#@ui_2f04c373c8a74073b688')).to_be_hidden()
+        day(page, '2026-12-05')
+        expect(page.locator('#@ui_81a1411694585d571a32')).to_contain_text('дела 3')
+    print('PASS old all-days templates, minimal defaults and discard, weekday change, empty and recorded history')
+
+
+def independent_draft(browser, url):
+    with journal(browser, url) as page:
+        group = settings(page)
+        group.locator('[data-mg="piano"]').click()
+        page.locator('#@ui_cdabd55cbfa8e752fdc8').fill('8')
+        page.locator('#@ui_db66f042abdb59cd33e8').click()
+        tab(page, 'jour')
+        create_from_day(page, CUSTOM)
+        before = snapshot(page)
+        assert next(it['pts'] for it in before['settings']['items'] if it['k'] == 'piano') == 1
+        tab(page, 'reglages')
+        page.locator('#@ui_ce77a1efa486446f1885').click()
+        expect(page.locator('#@ui_2f04c373c8a74073b688')).to_be_hidden()
+        after = snapshot(page)
+        assert len([item for item in after['settings']['items'] if item['ru'] == CUSTOM]) == 1
+        assert next(it['pts'] for it in after['settings']['items'] if it['k'] == 'piano') == 8
+        assert before['days'] == after['days']
+    print('PASS saving an independent settings draft preserves the new catalog mission and its dated assignment')
+
+
+def failed_and_repeated_save(browser, url):
+    with journal(browser, url) as page:
+        before = snapshot(page)
+        planner(page)
+        name, submit = page.locator('#@ui_b8a32d22b68d89af013d'), page.locator('#@ui_73532fc9b73d17319c6d')
+        name.fill('   ')
+        expect(submit).to_be_disabled()
+        name.press('Enter')
+        assert snapshot(page) == before
+        name.fill(CUSTOM)
+        page.evaluate('''() => {
+            const save = @ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45;
+            window.attempts = 0;
+            @ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45 = async (...args) => {
+                window.attempts++;
+                await new Promise((ok, fail) => {window.releaseCatalog = ok; window.failCatalog = fail});
+                return save(...args);
+            };
+        }''')
+        submit.click()
+        submit.evaluate('el => el.click()')
+        assert page.evaluate('attempts') == 1
+        page.evaluate("failCatalog(Error('QA catalog write failed'))")
+        expect(page.locator('#@ui_8fb8c18f436e8c78418d')).to_contain_text('QA catalog write failed')
+        expect(submit).to_be_enabled()
+        expect(name).to_have_value(CUSTOM)
+        assert snapshot(page) == before
+        submit.click()
+        assert page.evaluate('attempts') == 2
+        page.evaluate('releaseCatalog()')
+        expect(page.locator('#@ui_65eb2d37c8d03e80d6c1')).to_be_hidden()
+        after = snapshot(page)
+        template, = [item for item in after['settings']['items'] if item['ru'] == CUSTOM]
+        assert keys(page).count(template['k']) == 1
+
+        planner(page)
+        name.fill('  ' + CUSTOM.upper().replace(' ', '  ') + ' ')
+        expect(submit).to_be_disabled()
+        name.press('Enter')
+        page.locator('#@ui_cc3381222794287cef54').evaluate('f=>f.requestSubmit()')
+        expect(page.locator('#@ui_8fb8c18f436e8c78418d')).to_contain_text('уже есть')
+        assert page.evaluate('attempts') == 2
+        assert snapshot(page) == after
+    print('PASS slow duplicate taps, storage failure, retry and duplicate custom name')
+
+
+def weekly_save_retry(browser, url):
+    items=[{'k':'one','ru':'Разобрать книги','pts':2,'weekdays':[]},
+           {'k':'two','ru':'Полить цветы','pts':4,'weekdays':[2],'off':True}]
+    with journal(browser,url) as page:
+        restore(page,{'format':'@ui_d0cfd6ca05141f1982c6','version':3,'settings':{'items':items},
+                      'days':{TODAY:{'missions':[],'note':'Уже записано'}},'grades':{},'events':{}})
+        before=snapshot(page)
+        group=settings(page)
+        one=group.locator('[data-schedule="one"]')
+        two=group.locator('[data-schedule="two"]')
+        one.locator('[data-mission-weekday="1"]').click()
+        two.locator('[data-mission-weekday="2"]').click()
+        assert weekdays(one)==[1] and weekdays(two)==[]
+        expect(page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')).to_be_hidden()
+        page.evaluate("""() => {
+            const put=@ui_43b7c75d56f02a885fd7.put;window.saves=0;
+            @ui_43b7c75d56f02a885fd7.put=async (...args)=>{
+                window.saves++;await new Promise((ok,fail)=>{window.resumeSave=ok;window.rejectSave=fail});
+                return put(...args);
+            };
+        }""")
+        save=page.locator('#@ui_ce77a1efa486446f1885')
+        save.click()
+        save.evaluate('button => button.click()')
+        assert page.evaluate('saves')==1
+        page.evaluate("rejectSave(Error('QA disk busy'))")
+        expect(page.locator('#@ui_4dfdfb0af5b401b46c97')).to_contain_text('QA disk busy')
+        assert snapshot(page)==before and weekdays(one)==[1] and weekdays(two)==[]
+        save.click()
+        one.locator('[data-mission-weekday="3"]').click()
+        page.evaluate('resumeSave()')
+        expect(save).to_be_enabled()
+        saved=snapshot(page)
+        assert [x['weekdays'] for x in saved['settings']['items']]==[[1],[]]
+        assert saved['days']==before['days']
+        assert saved['settings']['items'][1]['off'] is True
+        expect(save).to_be_visible()
+        assert weekdays(one)==[1,3]
+        page.locator('#@ui_d85c06e67e3c767f747f').click()
+        expect(page.locator('#@ui_2f04c373c8a74073b688')).to_be_hidden()
+        assert weekdays(one)==[1] and snapshot(page)==saved
+        page.reload();ready(page);settings(page)
+        assert weekdays(one)==[1] and weekdays(two)==[]
+    print('PASS one settings transaction, failed write and retry, later draft, manual/off missions and saved dates')
+
+
+def direct_assignment_conflict(browser, url):
+    existing = {'missions':[{'k':'piano','ru':'Пианино','pts':2,'weekdays':[1]}], 'note':'Сохранить'}
+    with journal(browser,url,days={TODAY:existing}) as first:
+        day(first,TODAY)
+        second = first.context.new_page()
+        second.goto(url);ready(second);day(second,TODAY)
+        planner(first);planner(second)
+        row = first.locator('#@ui_65eb2d37c8d03e80d6c1').get_by_role('button',name='Дело по дому',exact=True)
+        row.evaluate('button => { button.click(); button.click() }')
+        expect(first.locator('#@ui_65eb2d37c8d03e80d6c1')).to_be_hidden()
+        actual = snapshot(first)
+        record=actual['days'][TODAY]
+        assert record['note']==existing['note'] and record['missions'][0]==existing['missions'][0]
+        assert [item['k'] for item in record['missions']]==['piano','maison']
+        assert actual['settings'] is None
+        second.locator('#@ui_65eb2d37c8d03e80d6c1').get_by_role('button',name='Дело по дому',exact=True).click()
+        expect(second.locator('#@ui_8fb8c18f436e8c78418d')).to_contain_text('изменились в другом окне')
+        expect(second.locator('#@ui_65eb2d37c8d03e80d6c1')).to_be_visible()
+        assert snapshot(first)==actual
+        second.close()
+    print('PASS two-action assignment, duplicate tap, preserved dated rules and concurrent window')
+
+
+def quick_name_and_date(browser, url):
+    old = {'missions': [], 'note':'Сохранённая заметка', 'used':12}
+    with journal(browser, url, days={TODAY:old}) as page:
+        day(page, TUESDAY); planner(page)
+        name, submit = page.get_by_label('Найти или создать миссию',exact=True), page.locator('#@ui_73532fc9b73d17319c6d')
+        expect(page.locator('#@ui_cc3381222794287cef54 input')).to_have_count(1)
+        expect(page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')).to_be_hidden()
+        name.fill('Черновик для вторника')
+        day(page, WEDNESDAY); planner(page)
+        expect(name).to_have_value('')
+        expect(submit).to_be_disabled()
+        name.fill('  '+CUSTOM+'  ')
+        name.press('Enter')
+        expect(page.locator('#@ui_65eb2d37c8d03e80d6c1')).to_be_hidden()
+        saved=snapshot(page)
+        template,=[item for item in saved['settings']['items'] if item['ru']==CUSTOM]
+        assert template['weekdays']==[] and template['pts']==1
+        key=template['k']
+        assert saved['days'][TODAY]==old and set(saved['days'])=={TODAY,WEDNESDAY}
+        assert sum(item['k']==key for item in saved['days'][WEDNESDAY]['missions'])==1
+        page.reload();ready(page);day(page,TUESDAY)
+        assert key not in keys(page)
+        settings(page).locator(f'[data-mg="{key}"]').click()
+        page.locator('#@ui_7bca7a5347a846fdd1d7').select_option('qty')
+        page.locator('#@ui_d791e3dde9354f1559de').fill('стр.')
+        page.locator('#@ui_cf1dc8bf22fc62b81550').fill('5')
+        page.locator('#@ui_cdabd55cbfa8e752fdc8').fill('3')
+        page.locator('#@ui_db66f042abdb59cd33e8').click()
+        page.locator('#@ui_ce77a1efa486446f1885').click()
+        expect(page.locator('#@ui_2f04c373c8a74073b688')).to_be_hidden()
+        updated=snapshot(page)
+        assert updated['days']==saved['days']
+        day(page,TUESDAY)
+        create_from_day(page,CUSTOM.upper().replace(' ','  '))
+        reused=snapshot(page)
+        assert reused['settings']==updated['settings']
+        assert all(reused['days'][date]==record for date,record in saved['days'].items())
+        picked,=[it for it in reused['days'][TUESDAY]['missions'] if it['k']==key]
+        assert (picked['ru'],picked['pts'],picked['qty'],picked['u'],picked['base'])==(CUSTOM,3,True,'стр.',5)
+    print('PASS name-only form, Enter, date switch, normalization, reuse, preserved history and one-off schedule')
+
+
+def search_and_create(browser,url):
+    draw=dict(k='art',ru='Рисовать карту',pts=3,weekdays=[2,4])
+    done=dict(k='choir',ru='Хор',pts=4)
+    history=dict(k='beads',ru='Собрать бусы',pts=7,chosen=True)
+    raw=dict(format='@ui_d0cfd6ca05141f1982c6',version=3,settings={'items':[draw,dict(done,ru='Новый хор'),
+             dict(k='hidden',ru='Бег',pts=2,off=True)]},
+             days={TODAY:{'missions':[done],'note':'Оставить'},TUESDAY:{'missions':[]},
+                   '2026-11-30':{'missions':[history]}},grades={},events={})
+    with journal(browser,url) as page:
+        restore(page,raw);day(page,TODAY);planner(page)
+        name=page.get_by_label('Найти или создать миссию',exact=True)
+        add=page.locator('#@ui_73532fc9b73d17319c6d')
+        picker=page.locator('#@ui_65eb2d37c8d03e80d6c1')
+        choices=picker.locator('.catalog-row:visible')
+        before=snapshot(page)
+        expect(picker.locator('input')).to_have_count(1)
+        name.fill('    КАРТУ ')
+        row=picker.get_by_role('button',name='Рисовать карту',exact=True)
+        expect(row).to_contain_text('+3 б. · Вт · Чт')
+        assert all('карту' in title.lower() for title in choices.evaluate_all('rows=>rows.map(r=>r.ariaLabel)'))
+        expect(page.locator('#@ui_2cc7ae2bb54d6d403e42')).to_be_hidden()
+        name.fill('рисовать   КАРТУ');expect(add).to_have_text('Добавить')
+        name.fill('Новый хор');expect(add).to_be_disabled();name.press('Enter')
+        name.fill('БЕГ');expect(add).to_be_disabled();expect(page.locator('#@ui_8fb8c18f436e8c78418d')).to_contain_text('выключена')
+        name.fill('Новая идея');expect(choices).to_have_count(0);expect(add).to_have_text('Создать')
+        name.press('Escape');planner(page);expect(name).to_have_value('');expect(row).to_be_visible()
+        assert snapshot(page)==before
+        name.fill('карту');row.click();expect(picker).to_be_hidden()
+        expected=deepcopy(before)
+        expected['days'][TODAY]['missions'].append(dict(k='art',ru=draw['ru'],pts=3,chosen=True))
+        assert snapshot(page)==expected
+        day(page,TUESDAY);planner(page)
+        name.fill('  собрать   БУСЫ  ');expect(add).to_have_text('Добавить');name.press('Enter')
+        expect(picker).to_be_hidden()
+        saved=snapshot(page)
+        assert saved['days'][TUESDAY]['missions']==[history]
+        assert saved['settings']['items']==raw['settings']['items']+[dict(k='beads',ru=history['ru'],pts=7,weekdays=[])]
+        assert all(saved['days'][d]==record for d,record in expected['days'].items() if d!=TUESDAY)
+        planner(page);name.fill('  Моя   карта  ');expect(add).to_have_text('Создать');add.click()
+        expect(picker).to_be_hidden()
+        final=snapshot(page)
+        new=final['settings']['items'][-1]
+        assert new==dict(k=new['k'],ru='Моя карта',pts=1,weekdays=[])
+        want=deepcopy(saved);want['settings']['items'].append(new)
+        want['days'][TUESDAY]['missions'].append(dict(k=new['k'],ru=new['ru'],pts=1,chosen=True))
+        assert final==want
+    print('PASS one-field search, partial choice, exact reuse, disabled names, assigned IDs, historical suggestions and one-day creation')
+
+
+def concurrent_creation(browser,url):
+    with journal(browser,url,days={TODAY:{'missions':[]},TUESDAY:{'missions':[]}}) as first:
+        second=first.context.new_page()
+        second.goto(url);ready(second)
+        for page,date,title in [(first,TODAY,'Моя карта'),(second,TUESDAY,'  моя   КАРТА  ')]:
+            day(page,date);planner(page)
+            page.locator('#@ui_b8a32d22b68d89af013d').fill(title)
+            expect(page.locator('#@ui_73532fc9b73d17319c6d')).to_have_text('Создать')
+        first.locator('#@ui_73532fc9b73d17319c6d').click();expect(first.locator('#@ui_65eb2d37c8d03e80d6c1')).to_be_hidden()
+        saved=snapshot(first)
+        second.locator('#@ui_73532fc9b73d17319c6d').click()
+        expect(second.locator('#@ui_8fb8c18f436e8c78418d')).to_contain_text('другом окне')
+        assert snapshot(second)==saved
+        second.reload();ready(second);day(second,TUESDAY);planner(second)
+        second.locator('#@ui_b8a32d22b68d89af013d').fill('моя   КАРТА')
+        expect(second.locator('#@ui_73532fc9b73d17319c6d')).to_have_text('Добавить')
+        second.locator('#@ui_b8a32d22b68d89af013d').press('Enter');expect(second.locator('#@ui_65eb2d37c8d03e80d6c1')).to_be_hidden()
+        want=deepcopy(saved);want['days'][TUESDAY]['missions']=want['days'][TODAY]['missions']
+        assert snapshot(first)==want
+        second.close()
+    print('PASS equivalent names on different dates share one catalog entry after a stale-window retry')
+
+
+def picker_preview(browser,url):
+    draw=dict(k='draw',ru='Рисовать',pts=3,qty=True,base=10,u='мин',step=5,max=8,weekdays=[5,2])
+    saved=dict(draw,ru='Старое название',pts=9,weekdays=[1],chosen=True)
+    orphan=dict(k='x',ru='Сшить чехол',pts=5,chosen=True,weekdays=[1,4])
+    assigned=dict(k='read',ru='Моя книга',pts=7)
+    raw=dict(format='@ui_d0cfd6ca05141f1982c6',version=3,settings={'items':[draw,dict(assigned,pts=2,weekdays=[]),
+             dict(k='water',ru='Полить цветок',pts=0),dict(k='rest',ru='Отдых',pts=1,weekdays=[]),
+             dict(k='off-desk',ru='Подготовить место для занятий',pts=4,off=True)]},
+             days={TODAY:{'missions':[assigned],'c':{'read':True}},
+                   '2026-11-30':{'missions':[saved,orphan]},WEDNESDAY:{'missions':[saved]}},
+             grades={},events={})
+    with journal(browser,url) as page:
+        restore(page,raw);day(page,TODAY)
+        before=snapshot(page);planner(page)
+        picker=page.locator('#@ui_65eb2d37c8d03e80d6c1')
+        row=picker.get_by_role('button',name='Рисовать',exact=True)
+        info='+3 б. за 10 мин, до 8 б. в день · Вт · Пт'
+        expect(row).to_contain_text(info)
+        expect(row).to_have_accessible_description(info+'. Уже выбирали в этот день недели')
+        for title,details in [('Сшить чехол','+5 б. · Разовая'),('Полить цветок','0 б. · Каждый день'),
+                              ('Отдых','+1 б. · Разовая'),('Собрать рюкзак на завтра','+1 б. · Разовая')]:
+            expect(picker.get_by_role('button',name=title,exact=True)).to_contain_text(details)
+        expect(page.locator('#@ui_2cc7ae2bb54d6d403e42 li')).to_contain_text('+7 б. · Разовая')
+        expect(picker.get_by_role('button',name='Подготовить место для занятий',exact=True)).to_have_count(0)
+        assert snapshot(page)==before
+        row.press('Enter');expect(picker).to_be_hidden()
+        expected=deepcopy(before)
+        expected['days'][TODAY]['missions'].append({k:v for k,v in dict(draw,chosen=True).items() if k!='weekdays'})
+        assert snapshot(page)==expected
+    print('PASS picker preview matches canonical awards and weekdays, manual suggestions, legacy templates and dated awards; opening writes nothing and picking preserves history')
+
+
+def repeat_editor(page,key):
+    button=page.locator(f'.mission-line [data-repeat-day="{key}"]')
+    expect(button).to_be_visible()
+    button.click()
+    panel=page.locator('#@ui_139b0988eabc78194ce4')
+    expect(panel).to_be_visible()
+    expect(page.locator('#@ui_c98411f3a1289251b04c')).to_be_hidden()
+    return panel
+
+
+def repeat_from_day(browser,url):
+    shared=dict(k='book',ru='Чтение',pts=3,qty=True,base=5,step=1,max=0,u='стр.',weekdays=[])
+    record=dict(missions=[dict(k='book',ru='Моя книга',pts=7,chosen=True)],c={'book':True},used=10)
+    raw=dict(format='@ui_d0cfd6ca05141f1982c6',version=3,settings={'items':[shared]},days={
+        TODAY:record,'2026-12-05':{'q':{'book':10}},TUESDAY:{'missions':[]},WEDNESDAY:deepcopy(record)
+    },events={},grades={})
+    with journal(browser,url) as page:
+        restore(page,raw);day(page,TODAY)
+        before=snapshot(page)
+        button=page.locator('[data-repeat-day="book"]')
+        expect(page.locator('[data-mission-menu="book"]')).to_have_attribute('aria-expanded','false')
+        expect(button).to_have_text('Разовая')
+        expect(button).to_have_accessible_name('Разовая. Изменить повтор: Моя книга')
+        button.focus();button.press('Enter')
+        expect(page.locator('#@ui_139b0988eabc78194ce4')).to_be_visible()
+        page.keyboard.press('Escape');expect(button).to_be_focused()
+        panel=repeat_editor(page,'book')
+        assert weekdays(panel)==[]
+        panel.get_by_role('button',name='Понедельник').click();page.keyboard.press('Escape')
+        expect(page.locator('[data-repeat-day="book"]')).to_be_focused()
+        assert snapshot(page)==before
+        repeat_editor(page,'book');assert weekdays(panel)==[]
+        for label in ('Понедельник','Среда'):panel.get_by_role('button',name=label).click()
+        page.evaluate("""() => {
+          const save=@ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45;window.calls=0;
+          @ui_43b7c75d56f02a885fd7.@ui_10c280120db7edba1b45=async (...args)=>{
+            if(++calls===1)throw Error('QA disk full');
+            await new Promise(resolve=>window.finish=resolve);return save(...args);
+          };
+        }""")
+        save=page.locator('#@ui_db66f042abdb59cd33e8')
+        save.click();expect(page.locator('#@ui_af2bf5b78365e76bd7bd')).to_contain_text('QA disk full')
+        assert snapshot(page)==before and weekdays(panel)==[1,3]
+        save.evaluate('b=>{b.click();b.click()}')
+        assert page.evaluate('calls')==2
+        page.evaluate('finish()');expect(page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')).to_be_hidden()
+        expected=deepcopy(before)
+        expected['settings'].update(items=[dict(shared,weekdays=[1,3])],legacyMissionItems=[shared],legacyMissionSoloMult=2)
+        assert snapshot(page)==expected
+        expect(button).to_have_text('Пн · Ср')
+        expect(button).to_be_focused()
+        mission_menu(page, 'book');expect(button).to_have_count(1);expect(button).to_be_visible()
+        page.reload();ready(page)
+        row=settings(page).locator('[data-schedule="book"]')
+        assert weekdays(row)==[1,3]
+        for date,visible in [('2026-12-14',True),('2026-12-15',False),('2026-12-16',True),(TUESDAY,False)]:
+            day(page,date);assert ('book' in keys(page))==visible
+        day(page,WEDNESDAY);expect(page.locator('[data-k="book"]')).to_be_checked()
+        assert snapshot(page)==expected
+        panel=repeat_editor(page,'book')
+        for label in ('Понедельник','Среда'):panel.get_by_role('button',name=label).click()
+        save.click();expect(page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')).to_be_hidden()
+        expected['settings']['items'][0]['weekdays']=[]
+        assert snapshot(page)==expected
+        expect(button).to_have_text('Разовая')
+        day(page,'2026-12-14');assert 'book' not in keys(page)
+        row=settings(page).locator('[data-schedule="book"]')
+        row.get_by_role('button',name='Пятница').click()
+        page.locator('#@ui_ce77a1efa486446f1885').click();expect(page.locator('#@ui_2f04c373c8a74073b688')).to_be_hidden()
+        day(page,WEDNESDAY);expect(button).to_have_text('Пт')
+        assert snapshot(page)['days']==before['days']
+    print('PASS repeat from a dated mission, one catalog, manual and scheduled days, cancellation, retry and unchanged raw history')
+    print('PASS direct schedule labels, keyboard activation, focus and refresh after save')
+
+
+def repeat_draft_conflicts(browser,url):
+    template=dict(k='art',ru='Рисование',pts=2,qty=False,weekdays=[1])
+    dated={'missions':[dict(k='art',ru='Акварель',pts=6)],'note':'Сохранить'}
+    with journal(browser,url) as page:
+        restore(page,dict(format='@ui_d0cfd6ca05141f1982c6',version=3,settings={'items':[template]},
+                          days={TODAY:dated},grades={},events={}))
+        group=settings(page)
+        group.locator('[data-mg="art"]').click();page.locator('#@ui_cdabd55cbfa8e752fdc8').fill('7');page.locator('#@ui_db66f042abdb59cd33e8').click()
+        day(page,TODAY);panel=repeat_editor(page,'art')
+        panel.get_by_role('button',name='Среда').click();page.locator('#@ui_db66f042abdb59cd33e8').click()
+        expect(page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')).to_be_hidden()
+        assert snapshot(page)['settings']['items']==[dict(template,weekdays=[1,3])]
+        group=settings(page);row=group.locator('[data-schedule="art"]')
+        expect(row.get_by_role('button',name='Среда')).to_have_attribute('aria-pressed','true')
+        assert weekdays(row)==[1,3]
+        page.locator('#@ui_ce77a1efa486446f1885').click();expect(page.locator('#@ui_2f04c373c8a74073b688')).to_be_hidden()
+        saved=snapshot(page)
+        assert saved['settings']['items']==[dict(template,pts=7,weekdays=[1,3])]
+        row.get_by_role('button',name='Пятница').click()
+        day(page,TODAY);repeat_editor(page,'art');panel.get_by_role('button',name='Среда').click()
+        page.locator('#@ui_db66f042abdb59cd33e8').click();expect(page.locator('#@ui_af2bf5b78365e76bd7bd')).to_contain_text('несохранённое')
+        assert snapshot(page)==saved
+        page.locator('#@ui_7d47f3a9e0d78e81dce2').click();settings(page);page.locator('#@ui_d85c06e67e3c767f747f').click()
+        day(page,TODAY);repeat_editor(page,'art')
+        other=page.context.new_page();other.goto(url);ready(other)
+        other_group=settings(other)
+        other_group.locator('[data-schedule="art"]').get_by_role('button',name='Вторник').click()
+        other.locator('#@ui_ce77a1efa486446f1885').click();expect(other.locator('#@ui_2f04c373c8a74073b688')).to_be_hidden()
+        newer=snapshot(other)
+        panel.get_by_role('button',name='Четверг').click()
+        page.locator('#@ui_db66f042abdb59cd33e8').click();expect(page.locator('#@ui_af2bf5b78365e76bd7bd')).to_contain_text('другом окне')
+        assert snapshot(page)==newer and newer['days']=={TODAY:dated}
+        other.close()
+    print('PASS day repeat merges independent settings drafts, rejects weekday conflicts and preserves concurrent updates')
+
+
+def repeat_implicit_and_orphan(browser,url):
+    everyday=dict(k='walk',ru='Прогулка',pts=4)
+    with journal(browser,url,settings={'items':[everyday]}) as page:
+        day(page,TODAY);before=snapshot(page)
+        expect(page.locator('[data-repeat-day="walk"]')).to_have_text('Каждый день')
+        panel=repeat_editor(page,'walk');assert weekdays(panel)==list(range(7))
+        page.locator('#@ui_db66f042abdb59cd33e8').click();expect(page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')).to_be_hidden()
+        assert snapshot(page)==before
+        repeat_editor(page,'walk');panel.get_by_role('button',name='Понедельник').click()
+        page.locator('#@ui_db66f042abdb59cd33e8').click();expect(page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')).to_be_hidden()
+        after=snapshot(page)
+        assert after['days']=={TODAY:{'missions':[everyday]}}
+        assert after['settings']['items']==[dict(everyday,weekdays=[2,3,4,5,6,0])]
+        page.reload();ready(page);day(page,TODAY);assert keys(page)==['walk']
+        day(page,'2026-12-14');assert keys(page)==[]
+    old=dict(k='old',ru='Новая идея',pts=7,chosen=True)
+    with journal(browser,url,days={TODAY:{'missions':[old],'c':{'old':True}}}) as page:
+        day(page,TODAY);before=snapshot(page)
+        expect(page.locator('[data-repeat-day="old"]')).to_have_text('Разовая')
+        panel=repeat_editor(page,'old');assert weekdays(panel)==[]
+        panel.get_by_role('button',name='Суббота').click();page.locator('#@ui_db66f042abdb59cd33e8').click()
+        expect(page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')).to_be_hidden()
+        after=snapshot(page)
+        assert after['days']==before['days']
+        assert [x for x in after['settings']['items'] if x['ru']==old['ru']]==[dict(k='old',ru=old['ru'],pts=7,weekdays=[6])]
+        day(page,SATURDAY);assert 'old' in keys(page)
+    off=dict(k='shared',ru='Новая идея',pts=2,weekdays=[2],off=True)
+    with journal(browser,url) as page:
+        restore(page,dict(format='@ui_d0cfd6ca05141f1982c6',version=3,settings={'items':[off]},events={},grades={},
+                          days={TODAY:{'missions':[dict(old,ru='НОВАЯ  ИДЕЯ')]}}))
+        day(page,TODAY);before=snapshot(page)
+        expect(page.locator('[data-repeat-day="old"]')).to_have_text('Разовая')
+        panel=repeat_editor(page,'old');assert weekdays(panel)==[2]
+        expect(page.locator('#@ui_af2bf5b78365e76bd7bd')).to_contain_text('включится')
+        panel.get_by_role('button',name='Среда').click();page.locator('#@ui_db66f042abdb59cd33e8').click()
+        expect(page.locator('#@ui_5e1c26b2f7c5b8ae6e0b')).to_be_hidden()
+        after=snapshot(page);assert after['days']==before['days']
+        enabled={k:v for k,v in off.items() if k!='off'}
+        assert after['settings']['items']==[dict(enabled,weekdays=[2,3])]
+        expect(page.locator('[data-repeat-day="old"]')).to_have_text('Вт · Ср')
+        day(page,WEDNESDAY);assert keys(page)==['shared']
+    print('PASS implicit current assignment preserved, missing legacy weekdays, promotion and disabled matching catalog identity')
+
+
+if __name__ == '__main__':
+    directory = sys.argv[1] if len(sys.argv) > 1 else 'www'
+    with ThreadingHTTPServer(('127.0.0.1', 0), partial(QuietHandler, directory=directory)) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with sync_playwright() as pw, pw.chromium.launch(executable_path=os.getenv('CHROMIUM_PATH')) as browser:
+            url = f'http://127.0.0.1:{server.server_port}'
+            for scenario in (undo_additions, fresh_schedule, catalog_and_day, old_templates, independent_draft, failed_and_repeated_save, direct_assignment_conflict, weekly_save_retry, quick_name_and_date, search_and_create, concurrent_creation, picker_preview, repeat_from_day, repeat_draft_conflicts, repeat_implicit_and_orphan):
+                scenario(browser, url)
+        server.shutdown()

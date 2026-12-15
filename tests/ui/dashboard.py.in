@@ -1,0 +1,348 @@
+"""Check dashboard navigation and explanations against a real, isolated journal."""
+import os
+import re
+import sys
+import threading
+from functools import partial
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+from playwright.sync_api import expect, sync_playwright
+from support import add as add_family_goal
+from support import QuietHandler, TODAY, day, journal, tab
+
+STATS = ('screen', 'balance', 'rank', 'phase')
+ARTIFACTS = Path('.agent/artifacts/catalog-114')
+
+
+def tile(page, stat):
+    return page.locator(f'button[data-stat="{stat}"]')
+
+
+def open_stat(page, stat):
+    button = tile(page, stat)
+    button.click()
+    panel = page.locator('#@ui_4ff44b7d19b60e8b3afc')
+    expect(panel).to_be_visible()
+    for key in STATS:
+        expect(tile(page, key)).to_have_attribute('aria-expanded', str(key == stat).lower())
+    return panel
+
+
+def bounded(page):
+    rects = page.locator('button[data-stat], #@ui_4ff44b7d19b60e8b3afc, #@ui_bd61fccb198a4dff4df4').evaluate_all('''els =>
+      els.filter(el=>el.getClientRects().length).map(el=>[el.getBoundingClientRect().left,el.getBoundingClientRect().right])''')
+    width = page.viewport_size['width']
+    assert all(0 <= left < right <= width + 1 for left, right in rects), (width, rects)
+    assert page.evaluate('document.documentElement.scrollWidth') == width
+
+
+def includes_number(panel, n):
+    expect(panel).to_contain_text(re.compile(rf'(?<!\d){n}(?!\d)'))
+
+
+def phase_count(panel, label, done, needed):
+    expect(panel).to_contain_text(re.compile(
+        rf'{label}[^\d]*{done}\s*(?:/|из)\s*{needed}(?!\d)', re.I))
+
+
+def remaining_goals(page, homework, piano):
+    phase = tile(page, 'phase')
+    for label, amount in [('Домашка', homework), ('Пианино', piano)]:
+        expect(phase).to_contain_text(f'{label}: {amount}', use_inner_text=True)
+
+
+def no_remaining_goals(page):
+    expect(tile(page, 'phase')).not_to_contain_text(re.compile(r'Домашка:|Пианино:', re.I), use_inner_text=True)
+
+
+def phase_text_fits(page):
+
+    assert tile(page, 'phase').evaluate("""el => {
+      const area=el.getBoundingClientRect();
+      const walker=document.createTreeWalker(el,NodeFilter.SHOW_TEXT);
+      while(walker.nextNode()){
+        if(!walker.currentNode.textContent.trim())continue;
+        const range=document.createRange();range.selectNodeContents(walker.currentNode);
+        for(const rect of range.getClientRects())
+          if(rect.left<area.left-1 || rect.right>area.right+1 || rect.top<area.top-1 || rect.bottom>area.bottom+1)return false;
+      }
+      return true;
+    }""")
+
+
+def daily_controls(browser, url):
+    missions = [
+        {'k': 'maison', 'ru': 'Накрыть на стол', 'pts': 1},
+        {'k': 'lecture', 'ru': 'Почитать 15 минут', 'pts': 2},
+        {'k': 'sac', 'ru': 'Собрать рюкзак', 'pts': 1},
+    ]
+    with journal(browser, url, settings={'items': missions}, days={TODAY: {'missions': missions}}) as page:
+        tab(page, 'jour')
+        edit = page.locator('[data-mission-menu="maison"]')
+        planner = page.locator('#@ui_65eb2d37c8d03e80d6c1')
+        gear = page.locator('[data-edit-day="maison"]')
+        add = page.locator('#@ui_73532fc9b73d17319c6d')
+        mark = page.locator('[data-k="maison"]')
+        heading = page.get_by_role('heading', name=re.compile(r'Сегодня.*7 декабря', re.I))
+        expect(heading).to_have_attribute('id', 'dTitle')
+        today = page.locator('#@ui_358784a42077a40f61bb')
+        expect(today).to_be_hidden()
+        expect(page.locator('#@ui_f13982744186359ea8cd')).to_be_hidden()
+
+        def closed():
+            expect(edit).to_have_accessible_name('Действия: Накрыть на стол')
+            expect(edit).to_have_attribute('aria-expanded', 'false')
+            for control in (gear, add, planner):
+                expect(control).to_be_hidden()
+            expect(page.locator('[data-edit-day]:visible')).to_have_count(0)
+
+        closed()
+        mark.check()
+        expect(mark).to_be_checked()
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')['days'][TODAY]['c']['maison'] is True
+        screen_reason = page.locator('#@ui_1e6ec7e1b37cd2420b43')
+        expect(screen_reason).to_be_empty()
+        closed()
+        quick = page.locator('#@ui_c1a5075d525119e1ef10 button')
+        expect(quick).to_have_text(['+15 мин', '+30 мин'])
+        quick.first.click()
+        quick.last.click()
+        used = page.locator('#@ui_f839161355091fcd9e33')
+        expect(used).to_have_value('45')
+        expect(screen_reason).to_contain_text('Осталось 0 мин')
+        for value in (60, 0):
+            used.fill(str(value))
+            expect(used).to_have_value(str(value))
+            assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')['days'][TODAY]['used'] == value
+        expect(screen_reason).to_be_empty()
+
+        edit.click()
+        expect(edit).to_have_attribute('aria-expanded', 'true')
+        expect(gear).to_be_visible()
+        expect(planner).to_be_hidden()
+        expect(page.locator('[data-edit-day]:visible')).to_have_count(1)
+        expect(page.locator('#@ui_3e98c10d0937fcf24189')).to_be_hidden()
+        page.locator('#@ui_eb024fe0583b512af526 summary').click()
+        expect(page.locator('#@ui_3e98c10d0937fcf24189')).to_be_visible()
+        expect(add).to_be_hidden()
+        gear.click()
+        expect(page.locator('#@ui_c98411f3a1289251b04c')).to_be_visible()
+        page.locator('#@ui_7d47f3a9e0d78e81dce2').click()
+        expect(gear).to_be_focused()
+        page.locator('#@ui_0fdb53fdc03390b555ac').click()
+        expect(add).to_be_visible()
+        expect(planner).to_be_visible()
+        expect(gear).to_be_hidden()
+        expect(page.locator('#@ui_3e98c10d0937fcf24189')).to_be_hidden()
+        page.locator('#@ui_0fdb53fdc03390b555ac').click()
+        closed()
+        edit.click()
+        page.locator('#@ui_c6c1c9a9c8543f1e4cd9').click()
+        expect(page.locator('#@ui_c62ca0d5d2b778fe2bf0')).to_contain_text(re.compile(r'8 дек', re.I))
+        expect(page.locator('#@ui_c62ca0d5d2b778fe2bf0')).not_to_contain_text(re.compile('сегодня', re.I))
+        closed()
+        expect(mark).not_to_be_checked()
+        expect(today).to_be_visible()
+        today.click()
+        expect(today).to_be_hidden()
+        expect(heading).to_be_visible()
+        expect(mark).to_be_checked()
+        edit.click()
+
+        for view in ('calendrier', 'notes', 'reglages'):
+            open_stat(page, 'rank')
+            tab(page, view)
+            expect(page.locator('button[data-stat]:visible')).to_have_count(0)
+            expect(page.locator('#@ui_4ff44b7d19b60e8b3afc')).to_be_hidden()
+            tab(page, 'jour')
+            expect(page.locator('button[data-stat]:visible')).to_have_count(4)
+            expect(page.locator('#@ui_4ff44b7d19b60e8b3afc')).to_be_hidden()
+            closed()
+        tab(page, 'calendrier')
+        page.locator('#@ui_c5cd76425e5654ab4450').fill('Запись семейной песни')
+        expect(page.locator('#@ui_3de4d16effd842018c58')).to_have_value(TODAY)
+        page.locator('#@ui_e4bb341779151d554027').click()
+        expect(page.locator('#@ui_6efc43d38f2a4ef370af')).to_contain_text('Запись семейной песни')
+        tab(page, 'jour')
+        expect(page.locator('#@ui_f13982744186359ea8cd')).to_be_visible()
+        expect(page.locator('#@ui_edd466a1452cc37547ed')).to_contain_text('Запись семейной песни')
+        tab(page, 'calendrier')
+        remove = page.locator('#@ui_6efc43d38f2a4ef370af [data-ed]')
+        remove.click()
+        remove.click()
+        expect(remove).to_have_count(0)
+        tab(page, 'jour')
+        expect(page.locator('#@ui_f13982744186359ea8cd')).to_be_hidden()
+
+        add_family_goal(page, 'Записать свою песню', 'В субботу вместе запишем песню.',
+                        ['Выбрать мелодию', 'Придумать припев'])
+        page.locator('#@ui_3b4a97494d30cbcfb571').click()
+        expect(page.locator('#@ui_8d8654933dce9df40462')).to_be_hidden()
+        page.reload()
+        expect(heading).to_be_visible()
+        expect(today).to_be_hidden()
+        expect(mark).to_be_checked()
+        expect(page.locator('#@ui_3b4a97494d30cbcfb571')).to_contain_text('Записать свою песню')
+        closed()
+        bounded(page)
+        page.evaluate('window.scrollTo(0,0)')
+        ARTIFACTS.mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(ARTIFACTS / 'ui-day-mobile.png'), animations='disabled')
+    print('PASS daily marks, mission editing entry and reset, date heading, daily-only tiles, compact screen minutes and upcoming events')
+
+
+def dashboard(browser, url):
+    marks = {'c': {'devoirs': True}, 'q': {'piano': 10}}
+    days = {'2026-11-30': marks, '2026-12-01': {'c': {'devoirs': True}},
+            '2026-12-05': {'q': {'piano': 10}}, TODAY: dict(marks, used=10),
+            '2026-12-08': marks, '2026-12-09': marks}
+    with journal(browser, url, settings={'startDate': '2026-11-30'}, days=days) as page:
+        tab(page, 'jour')
+        panel = page.locator('#@ui_4ff44b7d19b60e8b3afc')
+        expect(page.locator('button[data-stat]')).to_have_count(4)
+        expect(panel).to_be_hidden()
+        for key in STATS:
+            expect(tile(page, key)).to_have_attribute('aria-controls', 'statDetail')
+            expect(tile(page, key)).to_have_attribute('aria-expanded', 'false')
+        expect(tile(page, 'screen')).to_contain_text('45 мин')
+        expect(tile(page, 'balance')).to_contain_text('8 б.')
+        expect(tile(page, 'rank')).to_contain_text('Soldat')
+        expect(tile(page, 'phase')).to_contain_text('1')
+
+        for width in (320, 390):
+            page.set_viewport_size({'width': width, 'height': 844})
+            expect(panel).to_be_hidden()
+            remaining_goals(page, 'ещё 5 дн.', 'ещё 7 дн.')
+            phase_text_fits(page)
+            if width == 390:
+                page.evaluate('window.scrollTo(0,0)')
+                ARTIFACTS.mkdir(parents=True, exist_ok=True)
+                page.screenshot(path=str(ARTIFACTS / 'ui-phase-mobile.png'), animations='disabled')
+            open_stat(page, 'screen')
+            for n in (45, 10, 35):
+                includes_number(panel, n)
+            bounded(page)
+            open_stat(page, 'balance')
+            for n in (6, 3, 8):
+                includes_number(panel, n)
+            bounded(page)
+            open_stat(page, 'rank')
+            expect(panel).to_contain_text('Caporal')
+            for n in (9, 41):
+                includes_number(panel, n)
+            ladder = panel.locator('details#@ui_49760df8a03c2d276e63')
+            expect(ladder).to_be_visible()
+            rows = ladder.locator('#@ui_7cad15d4112d1de631e5 .li')
+            expect(rows.first).to_be_hidden()
+            ladder.locator('summary').press('Enter')
+            expect(rows).to_have_count(8)
+            expect(rows.first).to_contain_text('Soldat')
+            expect(rows.first).to_contain_text('Начало пути')
+            expect(rows.last).to_be_visible()
+            expect(rows.last).to_contain_text("Maréchal d'Empire")
+            expect(rows.last).to_contain_text('900')
+            bounded(page)
+            open_stat(page, 'phase')
+            expect(ladder).to_be_hidden()
+            phase_count(panel, 'Домаш[а-яё]*', 3, 8)
+            phase_count(panel, 'Пианино', 3, 10)
+            expect(panel).to_contain_text(re.compile('14[. ]+(?:дек|12)', re.I))
+            expect(panel).not_to_contain_text('..')
+            bounded(page)
+            if width == 390:
+                page.evaluate('window.scrollTo(0,0)')
+                page.screenshot(path=str(ARTIFACTS / 'ui-dashboard-expanded.png'), animations='disabled')
+            tile(page, 'phase').click()
+            expect(panel).to_be_hidden()
+            expect(tile(page, 'phase')).to_have_attribute('aria-expanded', 'false')
+
+        tile(page, 'phase').focus()
+        page.keyboard.press('Enter')
+        expect(panel).to_be_visible()
+        page.locator('#@ui_bd61fccb198a4dff4df4').focus()
+        page.keyboard.press('Escape')
+        expect(panel).to_be_hidden()
+        expect(tile(page, 'phase')).to_be_focused()
+        tile(page, 'screen').press('Space')
+        expect(panel).to_be_visible()
+        page.locator('#@ui_bd61fccb198a4dff4df4').click()
+        expect(panel).to_be_hidden()
+        expect(tile(page, 'screen')).to_be_focused()
+        print('PASS four tiles, real totals, panel switching, keyboard and touch, 320px and 390px')
+
+        open_stat(page, 'phase')
+        page.locator('[data-k="devoirs"]').uncheck()
+        phase_count(panel, 'Домаш[а-яё]*', 2, 8)
+        phase_count(panel, 'Пианино', 3, 10)
+        page.locator('[data-qk="piano"]').fill('0')
+        phase_count(panel, 'Пианино', 2, 10)
+        tile(page, 'phase').click()
+        expect(panel).to_be_hidden()
+        remaining_goals(page, 'ещё 6 дн.', 'ещё 8 дн.')
+        day(page, '2026-12-08')
+        page.locator('[data-qk="piano"]').fill('20')
+        remaining_goals(page, 'ещё 6 дн.', 'ещё 8 дн.')
+        open_stat(page, 'phase')
+        phase_count(panel, 'Пианино', 2, 10)
+        print('PASS automatic phase, future completions excluded and visible progress updates in place')
+
+
+def constraints(browser, url):
+    with journal(browser, url, settings={'phaseMode': '2', 'startDate': TODAY},
+                 days={TODAY: {'c': {'maison': True}, 'pen': {'devoirsNon': True}}}) as page:
+        tab(page, 'jour')
+        no_remaining_goals(page)
+        panel = open_stat(page, 'phase')
+        expect(tile(page, 'phase')).to_contain_text('2')
+        expect(panel).to_contain_text(re.compile(r'вручную|ручн', re.I))
+        expect(panel).not_to_contain_text(re.compile(r'следующая проверка|до перехода|осталось до этапа', re.I))
+        panel = open_stat(page, 'screen')
+        expect(tile(page, 'screen')).to_contain_text('0 мин')
+        expect(page.locator('#@ui_1e6ec7e1b37cd2420b43')).to_have_text('Сегодня без экрана')
+        expect(panel).to_contain_text(re.compile(r'домашк|домашнее задание', re.I))
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')['days'][TODAY]['pen']['devoirsNon']
+    with journal(browser, url, settings={'startDate': '2026-12-19'}) as page:
+        tab(page, 'jour')
+        no_remaining_goals(page)
+        for key in STATS:
+            panel = open_stat(page, key)
+            expect(panel).to_contain_text(re.compile(r'начн|начал|начин|старт|с 19', re.I))
+            expect(panel).to_contain_text(re.compile(r'19[. ]+(?:дек|12)', re.I))
+        print('PASS manually pinned phase, screen ban and journal not yet started')
+
+
+def goal_boundaries(browser, url):
+    with journal(browser, url, settings={'startDate': '2026-11-30', 'p1Devoirs': 0, 'p1Piano': 1}) as page:
+        tab(page, 'jour')
+        remaining_goals(page, 'готово', 'ещё 1 дн.')
+        page.locator('[data-qk="piano"]').fill('10')
+        remaining_goals(page, 'готово', 'готово')
+        expect(page.locator('#@ui_4ff44b7d19b60e8b3afc')).to_be_hidden()
+        page.reload()
+        remaining_goals(page, 'готово', 'готово')
+    with journal(browser, url, settings={'startDate': '2026-11-30', 'schoolWeek': [], 'p1Piano': 0}) as page:
+        tab(page, 'jour')
+        remaining_goals(page, 'нет учебных дней', 'готово')
+        page.set_viewport_size({'width': 320, 'height': 844})
+        phase_text_fits(page)
+        bounded(page)
+    with journal(browser, url, settings={'startDate': '2026-11-23', 'p1Devoirs': 0, 'p1Piano': 0}) as page:
+        tab(page, 'jour')
+        expect(tile(page, 'phase')).to_contain_text('2 ·')
+        no_remaining_goals(page)
+    print('PASS collapsed phase counts, zero targets, completion, no school days and automatic phase 2')
+
+
+if __name__ == '__main__':
+    directory = sys.argv[1] if len(sys.argv) > 1 else 'www'
+    with ThreadingHTTPServer(('127.0.0.1', 0), partial(QuietHandler, directory=directory)) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with sync_playwright() as pw:
+            with pw.chromium.launch(executable_path=os.getenv('CHROMIUM_PATH')) as browser:
+                url = f'http://127.0.0.1:{server.server_port}'
+                daily_controls(browser, url)
+                dashboard(browser, url)
+                constraints(browser, url)
+                goal_boundaries(browser, url)
+        server.shutdown()

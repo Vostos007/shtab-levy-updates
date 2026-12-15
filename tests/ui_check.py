@@ -1,4 +1,4 @@
-"""Run seven reviewed UI scenarios against the latest signed public package."""
+"""Run reviewed UI scenarios against the latest signed public package."""
 import hashlib
 import os
 from pathlib import Path
@@ -12,7 +12,11 @@ from zipfile import ZipFile
 from release import require, verify
 
 HERE = Path(__file__).resolve().parent
-CASES = ("field_focus", "alignment", "gestures", "motion", "layout", "languages", "theme")
+CASES = sorted(
+    path.name.removesuffix(".py.in") for path in (HERE / "ui").glob("*.py.in")
+    if path.name != "support.py.in"
+)
+require(CASES and all(re.fullmatch("[a-z_]+", case) for case in CASES), "Invalid case list")
 
 
 def prepare(work):
@@ -51,7 +55,7 @@ def main():
         verify()
         tests, web = prepare(work)
         failures = []
-        for case in (*CASES[1:], CASES[0]):
+        for case in CASES:
             start = time.monotonic()
             try:
                 result = subprocess.run(

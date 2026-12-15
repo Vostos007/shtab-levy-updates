@@ -1,0 +1,341 @@
+"""Choose, spend and restore real reward terms with isolated browser profiles."""
+import os
+import json
+import sys
+import threading
+from copy import deepcopy
+from datetime import datetime, timezone
+from functools import partial
+from http.server import ThreadingHTTPServer
+
+from playwright.sync_api import expect, sync_playwright
+from alignment import SCAN
+from support import create_from_day
+from support import add as add_goal, restore
+from support import QuietHandler, TODAY, day, export, journal, ready, tab
+
+
+def snap(p):
+    return p.evaluate('@ui_43b7c75d56f02a885fd7.snapshot({withHistory:true})')
+
+
+def choose(p, kind, amount, cost, name=None, unit=None):
+    p.locator('#@ui_6957da9e34ba39639989').select_option(kind)
+    if name:
+        p.locator('#@ui_9e2f796a4b55e2a8da89').fill(name)
+    if unit:
+        p.locator('#@ui_6e6fc1ac36095646bb8a').select_option('custom')
+        p.locator('#@ui_8e89ac3b0947707013fe').fill(unit)
+    p.locator('#@ui_b68cda3c3c6a01992d6c').fill(str(amount))
+    p.locator('#@ui_f4fefd9d93335781e4a4').fill(str(cost))
+
+
+def save(p):
+    p.locator('#@ui_867ee87fc46053033305').click()
+    expect(p.locator('#@ui_e847beb725567932c2f5')).to_be_hidden()
+
+
+def custom(browser, url):
+    with journal(browser, url, play=False, touch=True) as p:
+        p.set_default_timeout(3700)
+        empty = snap(p)
+        expect(p.locator('#@ui_6369260e83233ce4b24e')).to_be_in_viewport(ratio=1)
+        p.locator('#@ui_6369260e83233ce4b24e').tap()
+        choose(p, 'custom', 2, 3, 'Café <b> & vélo', 'заезда')
+        p.locator('#@ui_215ad621e14c16f967a6').tap()
+        assert snap(p) == empty
+        p.locator('#@ui_6369260e83233ce4b24e').tap()
+        choose(p, 'custom', 2, 3, 'Café <b> & vélo', 'заезда')
+        save(p)
+        expect(p.locator('#@ui_0fdb53fdc03390b555ac')).to_be_visible()
+        expect(p.locator('.play-time')).to_be_hidden()
+        expect(p.locator('#@ui_840866439ec748d71603')).to_contain_text('Café <b> & vélo')
+        expect(p.locator('[data-redeem]')).to_be_disabled()
+        p.reload()
+        ready(p)
+        expect(p.locator('[data-redeem]')).to_be_disabled()
+        assert not snap(p)['days']
+        print('PASS optional onboarding, custom terms, no fake journal day')
+
+
+def buy(p, index, expect_success=True):
+    p.once('dialog', lambda d: d.accept())
+    p.locator('[data-redeem]').nth(index).click()
+    expect(p.locator('#@ui_47288fc98772484efafa')).to_contain_text('Получено' if expect_success else 'Не сохранилось')
+
+
+def balance(p, value):
+    expect(p.locator('#@ui_fc964b29fb0203d28577')).to_have_text(f'Доступно сегодня · {value} б.')
+
+
+def exchange(browser, url):
+    old = '2026-12-06'
+    work = dict(k='walk', ru='Прогулка', pts=12)
+    settings = dict(items=[work], rate=10, caps=[36]*7, phaseMode='2', freeWeekend=0)
+    records = {old:dict(missions=[work], c={'walk':True}, note='old'), TODAY:dict(used=11)}
+    with journal(browser, url, settings=settings, days=records) as p:
+        tab(p,'jour')
+        tab(p,'reglages')
+        for index,(kind,amount,cost) in enumerate([
+                ('phone',10,1),('console',15,2),('screen',10,1),('kart',10,3),
+                ('ride',15,4),('arcade',20,2)]):
+            p.locator('#@ui_79d6bf5458763fb39094').click()
+            choose(p,kind,amount,cost)
+            if index==0:
+                p.locator('#@ui_f4fefd9d93335781e4a4').fill('0')
+                p.locator('#@ui_867ee87fc46053033305').click()
+                expect(p.locator('#@ui_e847beb725567932c2f5')).to_be_visible()
+                p.locator('#@ui_f4fefd9d93335781e4a4').fill('1')
+            save(p)
+        tab(p,'jour')
+        assert snap(p)['days']==records
+        balance(p,10)
+        expect(p.locator('#@ui_f839161355091fcd9e33')).to_have_value('11')
+        p.locator('#@ui_f839161355091fcd9e33').fill('10')
+        balance(p,11)
+        p.locator('#@ui_f839161355091fcd9e33').fill('11')
+        balance(p,10)
+        before=snap(p)
+        p.once('dialog',lambda d:d.dismiss())
+        p.locator('[data-redeem]').first.click()
+        assert snap(p)==before
+        p.evaluate("""() => {
+            const save=@ui_43b7c75d56f02a885fd7.@ui_83981473f9d3d7e0f71c;
+            @ui_43b7c75d56f02a885fd7.@ui_83981473f9d3d7e0f71c=async(...args)=>{@ui_43b7c75d56f02a885fd7.@ui_83981473f9d3d7e0f71c=save;throw Error('test retry')};
+        }""")
+        buy(p,0,False)
+        assert snap(p)==before
+        buy(p,0)
+        balance(p,9)
+        buy(p,1)
+        balance(p,7)
+        for option in p.locator('[data-redeem]').all()[:3]:
+            expect(option).to_be_disabled()
+            expect(option).to_have_text('Лимит экрана')
+        buy(p,3)
+        balance(p,4)
+        after=snap(p)
+        assert after['version']==5
+        assert after['days'][old]==records[old]
+        today=after['days'][TODAY]
+        assert today['used']==11 and [r['cost'] for r in today['exchanges']]==[1,2,3]
+        p.locator('#@ui_fcff61b687606375d461').click()
+        choose(p,'kart',10,1)
+        p.locator('#@ui_867ee87fc46053033305').click()
+        expect(p.locator('#@ui_1fbbe72543b7c43f1183')).to_contain_text('уже есть')
+        p.locator('[data-offer="3"]').click()
+        p.locator('#@ui_f4fefd9d93335781e4a4').fill('8')
+        save(p)
+        balance(p,4)
+        expect(p.locator('[data-redeem]').nth(3)).to_be_disabled()
+        p.locator('#@ui_fcff61b687606375d461').click()
+        p.locator('[data-offer="0"]').click()
+        p.once('dialog',lambda d:d.accept())
+        p.locator('#@ui_55c74efdad4e66d42885').click()
+        expect(p.locator('#@ui_e847beb725567932c2f5')).to_be_hidden()
+        p.reload()
+        ready(p)
+        balance(p,4)
+        assert snap(p)['days']==after['days']
+        p.locator('#@ui_c4d20064c429905f3731 summary').click()
+        expect(p.locator('#@ui_c4d20064c429905f3731')).to_contain_text('Телефон')
+        day(p,'2026-12-08')
+        expect(p.locator('[data-redeem]')).to_have_count(0)
+        balance(p,4)
+        day(p,old)
+        expect(p.locator('[data-redeem]')).to_have_count(0)
+        day(p,TODAY)
+        copy=export(p)
+        p.clock.set_fixed_time(datetime(2026, 12, 8, 12, tzinfo=timezone.utc))
+        p.reload()
+        ready(p)
+        tab(p, 'jour')
+        balance(p, 4)
+        expect(p.locator('[data-redeem]').first).to_be_enabled()
+        assert snap(p)['days'] == copy['days']
+    with journal(browser,url,play=False) as p:
+        empty=snap(p)
+        invalid=deepcopy(copy)
+        invalid['days'][TODAY]['exchanges'][0]['cost']=-1
+        tab(p,'reglages')
+        p.locator('#@ui_00117aed39a9c7e1ef6f').set_input_files({'name':'test.json','mimeType':'application/json','buffer':json.dumps(invalid).encode()})
+        expect(p.locator('#@ui_5f28a69aed306a9bea9a')).to_contain_text('Некорректная запись')
+        assert snap(p)==empty
+        duplicate=deepcopy(copy)
+        duplicate['days'][old]['exchanges']=[copy['days'][TODAY]['exchanges'][0]]
+        p.locator('#@ui_00117aed39a9c7e1ef6f').set_input_files({'name':'double.json','mimeType':'application/json','buffer':json.dumps(duplicate).encode()})
+        expect(p.locator('#@ui_5f28a69aed306a9bea9a')).to_contain_text('дважды')
+        assert snap(p)==empty
+        restore(p,copy)
+        balance(p,4)
+        assert dict(snap(p),createdAt=copy['createdAt'])==copy
+        buy(p,3)
+        balance(p,0)
+        expect(p.locator('[data-redeem]:enabled')).to_have_count(0)
+    print('PASS 6 rewards, shared cap, manual minutes, carry, price history, remove, retry and full restore')
+
+
+def combined_backup(browser, url):
+    with journal(browser, url, play=False) as p:
+        p.locator('#@ui_6369260e83233ce4b24e').click()
+        choose(p, 'custom', 1, 1, 'Бассейн', 'билет')
+        save(p)
+        add_goal(p)
+        create_from_day(p, 'Полить базилик')
+        mission, = [item for item in snap(p)['settings']['items'] if item['ru'] == 'Полить базилик']
+        p.locator(f'[data-k="{mission["k"]}"]').check()
+        balance(p, 1)
+        buy(p, 0)
+        balance(p, 0)
+        backup = export(p)
+        assert backup['familyGoals'] and backup['missionHistory'] and backup['version'] == 5
+        p.locator('#@ui_d52fd337f01644a0d206 summary').click()
+        p.locator('#@ui_5a2571520c6265968af1').fill('Другая семья')
+        with p.expect_navigation():
+            p.locator('#@ui_0b9d87829f72f4bb8851').click()
+        ready(p)
+        other = snap(p)
+        assert not other['days'] and not (other['settings'] or {}).get('rewardMenu')
+        tab(p, 'jour')
+        expect(p.locator('#@ui_6369260e83233ce4b24e')).to_be_visible()
+        tab(p, 'reglages')
+        p.locator('#@ui_d52fd337f01644a0d206 summary').click()
+        with p.expect_navigation():
+            p.locator('#@ui_b62bc317ec4c29f7e612').select_option('')
+        ready(p)
+        assert dict(snap(p), createdAt=backup['createdAt']) == backup
+    with journal(browser, url, play=False) as target:
+        restore(target, backup)
+        assert dict(snap(target), createdAt=backup['createdAt']) == backup
+        target.locator('#@ui_9c5f6be9ed8f73313e81').click()
+        expect(target.locator('#@ui_80bb42367e547e0c481a')).to_be_visible()
+        assert snap(target)['days'][TODAY]['exchanges'] == backup['days'][TODAY]['exchanges']
+        target.locator('#@ui_80bb42367e547e0c481a').click()
+        expect(target.locator(f'[data-k="{mission["k"]}"]')).to_be_checked()
+        assert snap(target)['days'] == backup['days']
+        balance(target, 0)
+    print('PASS transferred agreement, rewards, day undo and redo with no extra charge')
+
+
+def corrected_earnings(browser, url):
+    work = dict(k='walk', ru='Прогулка', pts=3)
+    entry = dict(missions=[work], c={'walk':True})
+    tomorrow = '2026-12-08'
+    with journal(browser, url, settings=dict(items=[work]), days={TODAY:entry, tomorrow:entry}) as p:
+        p.locator('#@ui_79d6bf5458763fb39094').click()
+        choose(p, 'kart', 10, 3)
+        save(p)
+        tab(p, 'jour')
+        balance(p, 3)
+        buy(p, 0)
+        balance(p, 0)
+        p.clock.set_fixed_time(datetime(2026, 12, 8, 12, tzinfo=timezone.utc))
+        p.reload()
+        ready(p)
+        balance(p, 3)
+        day(p, TODAY)
+        p.locator('[data-k="walk"]').uncheck()
+        day(p, tomorrow)
+        balance(p, 0)
+        expect(p.locator('[data-redeem]')).to_be_disabled()
+        p.locator('[data-k="walk"]').uncheck()
+        expect(p.locator('#@ui_5b74355670408b3400b0')).to_contain_text('3 б.')
+        expect(p.locator('[data-redeem]')).to_have_text('Нужно ещё 6 б.')
+        p.reload()
+        ready(p)
+        expect(p.locator('#@ui_5b74355670408b3400b0')).to_contain_text('3 б.')
+        day(p, TODAY)
+        p.locator('[data-k="walk"]').check()
+        day(p, tomorrow)
+        p.locator('[data-k="walk"]').check()
+        balance(p, 3)
+        assert len(snap(p)['days'][TODAY]['exchanges']) == 1
+    print('PASS corrected earnings cannot fund two rewards across days')
+
+
+def stale_balance(browser, url):
+    yesterday='2026-12-06'
+    work=dict(k='walk', ru='Прогулка', pts=3)
+    settings=dict(items=[work], rewardMenu=[dict(kind='ride',amount=10,unit='min',cost=3)])
+    with journal(browser,url,play=False) as p:
+        restore(p,dict(snap(p),version=5,settings=settings,days={yesterday:dict(missions=[work],c={'walk':True})}))
+        day(p,TODAY)
+        balance(p,3)
+        second=p.context.new_page()
+        second.goto(url)
+        ready(second)
+        day(second,yesterday)
+        second.locator('[data-k="walk"]').uncheck()
+        second.evaluate('@ui_43b7c75d56f02a885fd7.flush()')
+        buy(p,0,False)
+        assert TODAY not in snap(p)['days']
+        p.reload()
+        ready(p)
+        balance(p,0)
+    print('PASS stale earlier earnings cannot be spent from another tab')
+
+
+def paused(browser,url):
+    with journal(browser,url,days={TODAY:{'used':9}}) as p:
+        tab(p,'reglages')
+        p.locator('#@ui_4dae29cf780a2467aa89').uncheck()
+        original=snap(p)
+        p.locator('#@ui_79d6bf5458763fb39094').click()
+        choose(p,'ride',20,5)
+        p.evaluate("""() => {
+            const save=@ui_43b7c75d56f02a885fd7.put;
+            @ui_43b7c75d56f02a885fd7.put=async()=>{ @ui_43b7c75d56f02a885fd7.put=save; throw Error('full') };
+        }""")
+        p.locator('#@ui_867ee87fc46053033305').click()
+        expect(p.locator('#@ui_1fbbe72543b7c43f1183')).to_contain_text('full')
+        assert snap(p)==original
+        p.reload()
+        ready(p)
+        expect(p.locator('#@ui_4dae29cf780a2467aa89')).not_to_be_checked()
+        p.locator('#@ui_79d6bf5458763fb39094').click()
+        choose(p,'ride',20,5)
+        save(p)
+        p.reload()
+        ready(p)
+        expect(p.locator('#@ui_4dae29cf780a2467aa89')).not_to_be_checked()
+        p.locator('#@ui_4dae29cf780a2467aa89').check()
+        tab(p,'jour')
+        expect(p.locator('#@ui_840866439ec748d71603')).to_contain_text('Верховая езда')
+        assert snap(p)['days']==original['days']
+    print('PASS paused profile stays paused after a failed and successful settings edit')
+
+
+def layouts(browser,url):
+    for lang in ('ru','fr','en'):
+        p=browser.new_page(locale=lang,viewport={'width':390,'height':844})
+        p.goto(url)
+        ready(p)
+        p.locator('#@ui_6369260e83233ce4b24e').click()
+        choose(p,'custom',12,3,'La fête','tours')
+        for width,zoom in [(320,150),(390,100),(900,100)]:
+            p.set_viewport_size(dict(width=width,height=820))
+            p.evaluate('n=>document.documentElement.style.fontSize=n+"%"',zoom)
+            assert not (issues:=p.evaluate(SCAN)['issues']), (lang,width,issues)
+        save(p)
+        expect(p.locator('#@ui_840866439ec748d71603')).to_contain_text('La fête')
+        for width,zoom in [(320,150),(390,100)]:
+            p.set_viewport_size(dict(width=width,height=820))
+            p.evaluate('n=>document.documentElement.style.fontSize=n+"%"',zoom)
+            assert not (issues:=p.evaluate(SCAN)['issues']), (lang,width,issues)
+        p.close()
+    print('PASS reward editor and day geometry in Russian, French and English')
+
+
+if __name__ == '__main__':
+    root = sys.argv[1] if len(sys.argv)>1 else 'www'
+    with ThreadingHTTPServer(('127.0.0.1',0),partial(QuietHandler,directory=root)) as srv:
+        threading.Thread(target=srv.serve_forever,daemon=True).start()
+        with sync_playwright() as pw, pw.chromium.launch(executable_path=os.getenv('CHROMIUM_PATH')) as browser:
+            url=f'http://127.0.0.1:{srv.server_port}'
+            custom(browser, url)
+            exchange(browser, url)
+            combined_backup(browser, url)
+            corrected_earnings(browser, url)
+            stale_balance(browser, url)
+            paused(browser, url)
+            layouts(browser, url)

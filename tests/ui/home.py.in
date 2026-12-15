@@ -1,0 +1,152 @@
+"""Verify the three day layouts on a single unchanged journal."""
+import os
+import sys
+import threading
+from functools import partial
+from http.server import ThreadingHTTPServer
+
+from playwright.sync_api import expect, sync_playwright
+from support import name_child, pick
+from support import QuietHandler, TODAY, journal, tab, ready
+
+
+def check(browser, url):
+    work = dict(k="walk", ru="Прогулка", pts=12)
+    settings = dict(items=[work], rate=10, caps=[120]*7, phaseMode="2", freeWeekend=0)
+    with journal(browser, url, settings=settings, days={TODAY: dict(used=48, missions=[work], c={"walk": True})}) as p:
+        tab(p, "jour")
+        expect(p.locator("html")).to_have_attribute("data-home", "tasks")
+        p.locator("#@ui_f448d5f3f65d3033a0d5").click()
+        p.locator("#@ui_32cace872c63e8266abb").fill("Поход в горы")
+        p.locator("#@ui_d3956dae761df76d9b72 summary").click()
+        p.locator("#@ui_524ba451801dbc6e882c").fill("100")
+        p.locator("#@ui_6a7d0653a84c945d4ad6").fill("Отправимся в поход")
+        p.locator("#@ui_3e5c075d2b4b6c9ec482").click()
+        expect(p.locator("#@ui_189b371de5e6e4cef910")).to_be_hidden()
+        before = p.evaluate("@ui_43b7c75d56f02a885fd7.snapshot({withHistory:true})")
+        for home, marker in [("dream", ".mountains"), ("time", "#@ui_7dd6f94a6586c018b0fd"), ("tasks", "#@ui_57a06d0b211b65c83e70")]:
+            tab(p, "reglages")
+            p.locator("#@ui_6d1622d0f2bc1a5dba81 summary").click()
+            p.locator(f'input[name=home][value={home}]').check()
+            expect(p.locator("html")).to_have_attribute("data-home", home)
+            p.reload()
+            ready(p)
+            tab(p, "jour")
+            expect(p.locator(marker)).to_be_visible()
+            assert p.evaluate("@ui_43b7c75d56f02a885fd7.snapshot({withHistory:true})") == before
+            if home == "dream":
+                p.locator("#@ui_3b4a97494d30cbcfb571").click()
+                p.locator("#@ui_e9bdf809451a595c670e").click()
+                p.locator('#@ui_18cb5269a275e69da876 button[value="1"]').click()
+                p.locator('#@ui_478c45c81e34ed479014 button[value="24"]').click()
+                p.locator("#@ui_641ddd684bc7388c608a").click()
+                expect(p.locator("#@ui_5598fe046ad26d6dc116")).to_be_hidden()
+                expect(p.locator("#@ui_9ae737086a35d49b4c8f > .coverArt")).to_be_visible()
+                expect(p.locator(".mountains")).to_be_hidden()
+                p.reload()
+                ready(p)
+                tab(p, "jour")
+                expect(p.locator("#@ui_9ae737086a35d49b4c8f > .coverArt")).to_be_visible()
+                expect(p.locator(".mountains")).to_be_hidden()
+                if os.getenv("HOME_SHOTS"):
+                    p.screenshot(path=os.path.join(os.environ["HOME_SHOTS"], "crystals.png"))
+                p.locator("#@ui_3b4a97494d30cbcfb571").click()
+                p.locator("#@ui_e9bdf809451a595c670e").click()
+                expect(p.locator('#@ui_478c45c81e34ed479014 button[aria-pressed=true]:visible')).to_have_accessible_name("Кристаллы")
+                p.locator("#@ui_983a26fa7bc13b2dce50").click()
+                expect(p.locator(".mountains")).to_be_visible()
+                expect(p.locator("#@ui_9ae737086a35d49b4c8f > .coverArt")).to_have_count(0)
+            if home == "tasks":
+                expect(p.locator("#@ui_57a06d0b211b65c83e70 small")).to_have_text("1 / 1")
+                assert p.locator("#@ui_d5519d3c29a3b2a29be7").bounding_box()["y"] < p.locator("#@ui_f839161355091fcd9e33").bounding_box()["y"]
+            if home == "time":
+                expect(p.locator("#@ui_7dd6f94a6586c018b0fd small")).to_have_text("40%")
+            if os.getenv("HOME_SHOTS"):
+                p.evaluate("scrollTo(0,0)")
+                p.screenshot(path=os.path.join(os.environ["HOME_SHOTS"], home+".png"))
+    with journal(browser, url, settings=settings) as p:
+        def choose_palette(value):
+            tab(p, "reglages")
+            if not p.locator("#@ui_6d1622d0f2bc1a5dba81").evaluate("el=>el.open"):
+                p.locator("#@ui_6d1622d0f2bc1a5dba81 summary").click()
+            p.locator('[name=home][value=dream]').check()
+            if p.locator("#@ui_731af07feccf0ba0a36a").get_attribute("aria-expanded") == "false":
+                p.locator("#@ui_731af07feccf0ba0a36a").click()
+            p.locator(f'[name=palette][value={value}]').check()
+            expect(p.locator("html")).to_have_attribute("data-palette", value)
+            tab(p, "jour")
+
+        choose_palette("art24")
+        card = p.locator("#@ui_9ae737086a35d49b4c8f")
+        expect(card.locator(".mountains")).to_be_hidden()
+        expect(card.locator(".coverArt")).to_be_visible()
+        p.locator("#@ui_f448d5f3f65d3033a0d5").click()
+        p.locator("#@ui_32cace872c63e8266abb").fill("Мой мир")
+        p.locator("#@ui_d3956dae761df76d9b72 summary").click()
+        p.locator("#@ui_524ba451801dbc6e882c").fill("100")
+        p.locator("#@ui_6a7d0653a84c945d4ad6").fill("Построим город")
+        p.locator("#@ui_3e5c075d2b4b6c9ec482").click()
+        expect(p.locator("#@ui_189b371de5e6e4cef910")).to_be_hidden()
+        p.reload()
+        ready(p)
+        tab(p, "jour")
+        expect(card.locator(".coverArt")).to_be_visible()
+        expect(card.locator(".mountains")).to_be_hidden()
+        expect(p.locator("#@ui_d5519d3c29a3b2a29be7 .coverArt")).to_have_count(0)
+        if os.getenv("HOME_SHOTS"):
+            p.evaluate("scrollTo(0,0)")
+            p.screenshot(path=os.path.join(os.environ["HOME_SHOTS"], "profile.png"))
+        name_child(p, "Аня")
+        name_child(p, "Лёва", create=True)
+        expect(card.locator(".coverArt")).to_have_count(0)
+        choose_palette("art11")
+        expect(card.locator(".coverArt")).to_be_visible()
+        pick(p, "Аня")
+        tab(p, "jour")
+        expect(p.locator("html")).to_have_attribute("data-palette", "art24")
+        for home in ("time", "tasks", "dream"):
+            tab(p, "reglages")
+            if not p.locator("#@ui_6d1622d0f2bc1a5dba81").evaluate("el=>el.open"):
+                p.locator("#@ui_6d1622d0f2bc1a5dba81 summary").click()
+            p.locator(f'[name=home][value={home}]').check()
+            expect(p.locator("html")).to_have_attribute("data-home", home)
+            tab(p, "jour")
+            expect(card.locator(".coverArt")).to_have_count(int(home == "dream"))
+        card.locator(".coverArt").click()
+        expect(p.locator("#@ui_478c45c81e34ed479014 [aria-pressed=true]")).to_have_accessible_name("Кристаллы")
+        p.locator('#@ui_478c45c81e34ed479014 button[value="7"]').click()
+        p.locator("#@ui_641ddd684bc7388c608a").click()
+        expect(p.locator("#@ui_5598fe046ad26d6dc116")).to_be_hidden()
+        choose_palette("art11")
+        card.locator(".coverArt").click()
+        expect(p.locator("#@ui_478c45c81e34ed479014 [aria-pressed=true]")).to_have_accessible_name("Воздушный порт")
+        p.locator("#@ui_983a26fa7bc13b2dce50").click()
+        expect(p.locator("#@ui_5598fe046ad26d6dc116")).to_be_hidden()
+        card.locator(".coverArt").click()
+        expect(p.locator("#@ui_478c45c81e34ed479014 [aria-pressed=true]")).to_have_accessible_name("Космос")
+        p.locator("#@ui_5604cce6b01070e65bd3").set_input_files(dict(name="photo.png", mimeType="image/png", buffer=p.screenshot()))
+        expect(p.locator("#@ui_5c1d94c9c677a98eb3e1 img")).to_be_visible()
+        p.locator("#@ui_641ddd684bc7388c608a").click()
+        expect(p.locator("#@ui_5598fe046ad26d6dc116")).to_be_hidden()
+        choose_palette("art24")
+        p.reload()
+        ready(p)
+        tab(p, "jour")
+        expect(card.locator("img.coverArt")).to_be_visible()
+        expect(card.locator(".mountains")).to_be_hidden()
+        card.locator("img.coverArt").press("Enter")
+        p.locator("#@ui_983a26fa7bc13b2dce50").click()
+        expect(p.locator("#@ui_5598fe046ad26d6dc116")).to_be_hidden()
+        choose_palette("forest")
+        expect(card.locator(".mountains")).to_be_visible()
+        card.locator(".mountains").click()
+        expect(p.locator("#@ui_5598fe046ad26d6dc116")).to_be_visible()
+        p.locator("#@ui_ec2fce4669d8c49383b5").click()
+
+
+if __name__ == "__main__":
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=sys.argv[1] if len(sys.argv)>1 else "www")) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with sync_playwright() as pw, pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH")) as browser:
+            check(browser, f"http://127.0.0.1:{server.server_port}")
+    print("PASS home layouts, day totals, persistence and journal isolation")

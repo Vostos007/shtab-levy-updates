@@ -1,0 +1,68 @@
+"""Exercise the update button and its interaction with a pending background check."""
+import os
+import sys
+import threading
+import time
+from functools import partial
+from http.server import ThreadingHTTPServer
+
+from playwright.sync_api import expect, sync_playwright
+from support import QuietHandler, ready, tab
+
+
+def wait_for(page, expression):
+    deadline = time.monotonic() + 15
+    while not page.evaluate(expression):
+        if time.monotonic() >= deadline:
+            raise AssertionError(expression)
+        time.sleep(0.05)
+
+
+def check(browser, url):
+    page = browser.new_page(locale="ru-RU")
+    page.add_init_script("""window.calls=0; window.installs=0;
+        window.Capacitor={isNativePlatform:()=>true,Plugins:{AppUpdates:{
+          check:()=>{calls++;return new Promise((ok,fail)=>{window.respond=ok;window.refuse=fail})},
+          install:async()=>{installs++}
+        }}};""")
+    page.goto(url)
+    ready(page)
+    snapshot = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+    assert all(not snapshot[group] for group in ('days', 'events', 'grades'))
+    tab(page, 'reglages')
+    button = page.get_by_role('button', name='Обновить', exact=True)
+    assert page.get_by_text('Доступ к обновлениям').count() == 0
+    wait_for(page, 'window.calls===1')
+    button.click()
+    expect(button).to_be_disabled()
+    assert page.evaluate('calls') == 1
+    page.evaluate("respond({state:'ready',version:'9.0.0'})")
+    wait_for(page, 'window.installs===1')
+    expect(button).to_be_enabled()
+    page.reload()
+    ready(page)
+    tab(page, 'reglages')
+    wait_for(page, 'window.calls===1')
+    page.evaluate("respond({state:'current'})")
+    status = page.locator('#@ui_da7ab1392151a2f6b937')
+    expect(status).to_have_text('Установлена последняя версия.')
+    assert page.evaluate('installs') == 0
+    button.click()
+    page.evaluate("refuse(Error('Нет соединения'))")
+    expect(status).to_have_text('Нет соединения')
+    expect(button).to_be_enabled()
+    button.click()
+    page.evaluate("respond({state:'ready',version:'9.0.0'})")
+    wait_for(page, 'window.installs===1')
+    page.close()
+    print('PASS one-tap download and install, join background check, offline retry and current release')
+
+
+if __name__ == '__main__':
+    directory = sys.argv[1] if len(sys.argv) > 1 else 'www'
+    with ThreadingHTTPServer(('127.0.0.1', 0), partial(QuietHandler, directory=directory)) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with sync_playwright() as pw:
+            with pw.chromium.launch(executable_path=os.getenv('CHROMIUM_PATH')) as browser:
+                check(browser, f'http://127.0.0.1:{server.server_port}')
+        server.shutdown()

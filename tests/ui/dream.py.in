@@ -1,0 +1,103 @@
+"""Verify automatic progress and voluntary spending using the real journal."""
+import os
+import threading
+from functools import partial
+from http.server import ThreadingHTTPServer
+
+from playwright.sync_api import expect, sync_playwright
+from support import QuietHandler, TODAY, journal, ready, tab
+from support import details, restore, goal_snap as snap
+
+
+def check(browser, url):
+    work = dict(k="walk", ru="Прогулка", pts=12)
+    settings = dict(items=[work], rate=10, caps=[120]*7, phaseMode="2", freeWeekend=0)
+    records = {d: dict(missions=[work], c={"walk": True})
+               for d in ["2026-12-06", TODAY, "2026-12-08"]}
+    with journal(browser, url, settings=settings, days=records) as p:
+        p.set_default_timeout(3900)
+        errors=[]
+        p.on("pageerror", lambda error: errors.append(error))
+        tab(p, "jour")
+        p.locator("#@ui_f448d5f3f65d3033a0d5").click()
+        p.locator("#@ui_32cace872c63e8266abb").fill("Велосипед")
+        p.locator("#@ui_d3956dae761df76d9b72 summary").click()
+        p.locator("#@ui_524ba451801dbc6e882c").fill("35")
+        p.locator("#@ui_faf9c9ff242b43c56dcf").select_option("walk")
+        p.locator("#@ui_9a3ac4549b40f281cf3a").fill("2027-06-01")
+        p.locator("#@ui_6a7d0653a84c945d4ad6").fill("Купить велосипед")
+        p.locator("#@ui_3e5c075d2b4b6c9ec482").click()
+        expect(p.locator("#@ui_189b371de5e6e4cef910")).to_be_hidden()
+        details(p)
+        status = p.locator("#@ui_10d601eb0d86166fd1b0")
+        expect(status).to_contain_text("12 / 35")
+        expect(p.locator("#@ui_d2956f816a057e4c0977")).to_be_hidden()
+        expect(p.locator("#@ui_63fcc5211dabf14d926b")).to_be_visible()
+        expect(p.locator("#@ui_eff55ff8393437831fdf")).to_contain_text("2027")
+        p.locator("#@ui_fd9d1f66f5c62894bc06").click()
+        p.locator("#@ui_484cd4981b8eadb3c299").fill("2026-12-06")
+        p.locator("#@ui_9a3ac4549b40f281cf3a").fill("2026-12-06")
+        p.locator("#@ui_3e5c075d2b4b6c9ec482").click()
+        expect(status).to_contain_text("24 / 35")
+        expect(p.locator("#@ui_eff55ff8393437831fdf")).to_contain_text("Срок прошёл")
+        p.locator("#@ui_fd9d1f66f5c62894bc06").click()
+        p.locator("#@ui_9a3ac4549b40f281cf3a").fill("2027-06-01")
+        p.locator("#@ui_484cd4981b8eadb3c299").fill(TODAY)
+        p.locator("#@ui_3e5c075d2b4b6c9ec482").click()
+        expect(status).to_contain_text("12 / 35")
+        p.locator('[data-k="walk"]').uncheck()
+        expect(status).to_contain_text("0 / 35")
+        p.locator('[data-k="walk"]').check()
+        expect(status).to_contain_text("12 / 35")
+        p.locator("#@ui_f839161355091fcd9e33").fill("10")
+        p.locator("#@ui_f839161355091fcd9e33").blur()
+        expect(status).to_contain_text("12 / 35")
+        p.locator("#@ui_1c26e82558aa0ddafc17 summary").click()
+        pay = p.locator("#@ui_89f8e96f71862d717ca4 [type=submit]")
+        p.locator("#@ui_513440367365df1a8c49").click()
+        expect(p.locator("#@ui_a365fd5a5a7648757c3b")).to_have_value("23")
+        p.locator("#@ui_a365fd5a5a7648757c3b").fill("3")
+        pay.click()
+        expect(status).to_contain_text("12 / 35")
+        p.once("dialog", lambda d: d.accept())
+        pay.click()
+        expect(status).to_contain_text("15 / 35")
+        saved=snap(p)
+        assert saved["days"][TODAY]["exchanges"][0]["cost"]==3
+        assert saved["days"]["2026-12-06"]==records["2026-12-06"]
+        p.reload()
+        ready(p)
+        details(p)
+        expect(status).to_contain_text("15 / 35")
+        assert not errors, errors
+    with journal(browser, url) as p:
+        restore(p,saved)
+        status = p.locator("#@ui_10d601eb0d86166fd1b0")
+        pay = p.locator("#@ui_89f8e96f71862d717ca4 [type=submit]")
+        details(p)
+        expect(status).to_contain_text("15 / 35")
+        p.locator("#@ui_1c26e82558aa0ddafc17 summary").click()
+        p.locator("#@ui_513440367365df1a8c49").click()
+        expect(p.locator("#@ui_a365fd5a5a7648757c3b")).to_have_value("20")
+        stale = p.context.new_page()
+        stale.goto(url)
+        ready(stale)
+        details(stale)
+        stale.locator("#@ui_1c26e82558aa0ddafc17 summary").click()
+        stale.locator("#@ui_513440367365df1a8c49").click()
+        p.once("dialog", lambda d: d.accept())
+        pay.click()
+        expect(p.locator("#@ui_d2956f816a057e4c0977")).to_be_visible()
+        expect(p.locator("#@ui_1c26e82558aa0ddafc17")).to_be_hidden()
+        stale.once("dialog", lambda d: d.accept())
+        stale.locator("#@ui_89f8e96f71862d717ca4 [type=submit]").click()
+        expect(stale.locator("#@ui_e45a3ef8805a36185d0e")).to_contain_text("Не сохранилось")
+        assert len(snap(p)["days"][TODAY]["exchanges"])==2
+        print("PASS mission dates, screen time, partial and full contributions, reload, restore")
+
+
+if __name__=="__main__":
+    with ThreadingHTTPServer(("127.0.0.1",0),partial(QuietHandler,directory="www")) as srv:
+        threading.Thread(target=srv.serve_forever,daemon=True).start()
+        with sync_playwright() as pw, pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH")) as browser:
+            check(browser, f"http://127.0.0.1:{srv.server_port}")

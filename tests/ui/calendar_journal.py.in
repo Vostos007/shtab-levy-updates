@@ -1,0 +1,31 @@
+"""A calendar selection reads the same journal without writing a day."""
+import os
+import threading
+from functools import partial
+from http.server import ThreadingHTTPServer
+
+from playwright.sync_api import expect, sync_playwright
+from support import QuietHandler, TODAY, journal, tab
+
+with ThreadingHTTPServer(("127.0.0.1",0),partial(QuietHandler,directory="www")) as srv:
+    threading.Thread(target=srv.serve_forever,daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_port}"
+    with sync_playwright() as pw, pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH")) as browser:
+        data = {"note":"<b>Проверка</b>", "used":15, "c":{"walk":True},
+                "missions":[{"k":"walk","ru":"Прогулка","pts":2},{"k":"book","ru":"Чтение","pts":1}]}
+        with journal(browser,url,days={TODAY:data},touch=True) as page:
+            tab(page,"calendrier")
+            before = page.evaluate("@ui_43b7c75d56f02a885fd7.snapshot({withHistory:true})")
+            if os.getenv("CAL_PREVIEW"):
+                page.screenshot(path=os.environ["CAL_PREVIEW"])
+            expect(page.locator("#@ui_25480c7b2ea303ddc468 .cdTask")).to_have_count(2)
+            expect(page.locator(".cdTask.done")).to_contain_text("Прогулка")
+            expect(page.locator(".cdNote")).to_have_text(data["note"])
+            expect(page.locator("#@ui_25480c7b2ea303ddc468 progress")).to_have_js_property("value",1)
+            page.locator('#@ui_f28c5d59eb1307e88ffc [data-cd="2026-12-08"]').tap()
+            expect(page.locator("#@ui_25480c7b2ea303ddc468")).not_to_contain_text("Проверка")
+            expect(page.locator("#@ui_4c039af27430993333dd")).to_be_visible()
+            page.locator("#@ui_63df3c5070f861edacbb").tap()
+            expect(page.locator(".cdNote")).to_have_text(data["note"])
+            assert page.evaluate("@ui_43b7c75d56f02a885fd7.snapshot({withHistory:true})") == before
+print("PASS inline calendar, selection, progress, notes and unchanged journal")

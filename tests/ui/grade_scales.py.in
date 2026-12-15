@@ -1,0 +1,310 @@
+"""Enter grades in a mobile profile and verify the actual journal and point calculations."""
+import os
+import sys
+import threading
+from functools import partial
+from http.server import ThreadingHTTPServer
+
+from playwright.sync_api import expect, sync_playwright
+
+from alignment import SCAN
+from support import restore
+from support import QuietHandler, TODAY, day, enable_play, export, journal, ready, tab
+
+
+def records(page):
+    return page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot().then(s => s.grades)')
+
+
+def scale(page, maximum):
+    expect(page.locator('#@ui_859d571685c28437f4db')).to_have_value(str(maximum))
+    preset = page.locator('#@ui_8440847c0992f66db731')
+    expect(preset).to_have_value('custom' if maximum == 25 else str(maximum))
+    expect(preset.locator('option:checked')).to_have_count(1)
+    assert page.locator('#@ui_859d571685c28437f4db').is_visible() == (maximum == 25)
+
+
+def enter(page, value):
+    field = page.locator('#@ui_22b29cdcd3d942bf7f09')
+    field.fill(str(value))
+    field.press('Enter')
+    expect(field).to_have_value('')
+
+
+def automatic(browser, url):
+    with journal(browser, url, touch=True) as p:
+        tab(p, 'notes')
+        scale(p, 20)
+        expect(p.locator('#@ui_ea22544446d6135e43a9')).not_to_have_attribute('open', '')
+        p.locator('#@ui_ea22544446d6135e43a9 summary').click()
+        expect(p.locator('#@ui_a975c06f4f66b808c05c')).to_be_visible()
+
+        expect(p.locator('#@ui_44b79d9dfc86983fedfe input[type=number]').last).to_have_id('gVal')
+        subject = p.locator('#@ui_2728e471ea47f86ed348')
+        subject.select_option('Maths')
+        p.locator('#@ui_8440847c0992f66db731').select_option('5')
+        expect(p.locator('#@ui_22b29cdcd3d942bf7f09')).to_be_focused()
+        scale(p, 5)
+        expect(p.locator('#@ui_a975c06f4f66b808c05c .li').filter(has_text='Maths')).to_contain_text('3,5/5')
+        enter(p, 4)
+        scale(p, 5)
+        tab(p, 'reglages')
+        expect(p.locator('#@ui_1ff411ff597be453894c th')).to_have_text([f'{v}/5' for v in range(1,6)])
+        expect(p.locator('#@ui_1ff411ff597be453894c td').nth(3)).to_have_text('+2')
+        tab(p, 'notes')
+        subject.select_option('Musique')
+        scale(p, 5)
+        p.locator('#@ui_8440847c0992f66db731').select_option('10')
+        enter(p, 8)
+        subject.select_option('EPS')
+        scale(p, 10)
+        p.locator('#@ui_8440847c0992f66db731').select_option('20')
+        enter(p, 16)
+        assert sorted((g['val'], g['max']) for g in records(p).values()) == [(4, 5), (8, 10), (16, 20)]
+        expect(p.locator('#@ui_90d88a320426a7cf9cd7 .pt')).to_have_text(['+2', '+2', '+2'])
+        maths = p.locator('#@ui_a975c06f4f66b808c05c .li').filter(has_text='Maths')
+        expect(maths).to_contain_text('4/5')
+        expect(maths).to_contain_text('3,5/5')
+        tab(p, 'jour')
+        expect(p.locator('#@ui_81a1411694585d571a32')).to_contain_text('оценки +6')
+        p.reload()
+        ready(p)
+        tab(p, 'notes')
+        subject.select_option('Maths')
+        scale(p, 5)
+        subject.select_option('Musique')
+        scale(p, 10)
+        subject.select_option('EPS')
+        scale(p, 20)
+        subject.select_option('Maths')
+        enter(p, 4.7)
+        scale(p, 5)
+        expect(p.locator('#@ui_90d88a320426a7cf9cd7')).to_contain_text('4,7/5')
+        saved = export(p)
+    with journal(browser, url, play=False) as target:
+        restore(target, saved)
+        tab(target, 'notes')
+        target.locator('#@ui_2728e471ea47f86ed348').select_option('Musique')
+        scale(target, 10)
+        assert records(target) == saved['grades']
+        tab(target, 'reglages')
+        target.locator('#@ui_d52fd337f01644a0d206 summary').click()
+        target.locator('#@ui_5a2571520c6265968af1').fill('Test B')
+        with target.expect_navigation():
+            target.locator('#@ui_0b9d87829f72f4bb8851').click()
+        ready(target)
+        tab(target, 'jour')
+        enable_play(target)
+        tab(target, 'notes')
+        scale(target, 20)
+        assert not records(target)
+    print('PASS single scale selector, Android-style Enter, proportional scores, per-subject recall, transfer and isolation')
+
+
+def recent_scale(browser, url):
+    with journal(browser, url) as p:
+        tab(p, 'notes')
+        p.locator('#@ui_2728e471ea47f86ed348').select_option('Maths')
+        p.locator('#@ui_8440847c0992f66db731').select_option('5')
+        enter(p, 4)
+        p.reload()
+        ready(p)
+        tab(p, 'notes')
+        expect(p.locator('#@ui_2728e471ea47f86ed348')).to_have_value('Maths')
+        scale(p, 5)
+        p.locator('#@ui_8440847c0992f66db731').select_option('custom')
+        p.locator('#@ui_859d571685c28437f4db').fill('25')
+        scale(p, 25)
+        p.locator('#@ui_22b29cdcd3d942bf7f09').fill('17')
+        before = records(p)
+        p.evaluate("""() => {
+            const put = @ui_43b7c75d56f02a885fd7.put
+            @ui_43b7c75d56f02a885fd7.put = async () => { @ui_43b7c75d56f02a885fd7.put = put; throw Error('busy') }
+        }""")
+        p.locator('#@ui_44b79d9dfc86983fedfe .pri').click()
+        expect(p.locator('#@ui_44b79d9dfc86983fedfe .pri')).to_be_enabled()
+        assert records(p) == before
+        scale(p, 25)
+        p.reload()
+        ready(p)
+        tab(p, 'notes')
+        scale(p, 5)
+        p.locator('#@ui_8440847c0992f66db731').select_option('custom')
+        p.locator('#@ui_859d571685c28437f4db').fill('25')
+        enter(p, 17)
+        scale(p, 25)
+        mark = next(k for k,g in records(p).items() if g['max'] == 25)
+        remove = p.locator(f'[data-del="{mark}"]')
+        remove.click()
+        remove.click()
+        expect(remove).to_have_count(0)
+        scale(p, 5)
+        assert records(p) == before
+    print('PASS last saved subject across restart, retry after failure, deletion restores earlier scale')
+
+
+def drafts(browser, url):
+    history = {
+        'older': dict(sub='Maths', date=TODAY, val=18, max=20, ts=100),
+        'recent': dict(sub='Maths', date='2026-12-05', val=4, max=5, ts=200),
+        'legacy': dict(sub='EPS', date='2026-12-04', val=12),
+        'other': dict(sub='Anglais', date='2026-12-06', val=17, max=25, ts=150)
+    }
+    with journal(browser, url, grades=history) as p:
+        tab(p, 'notes')
+        subject = p.locator('#@ui_2728e471ea47f86ed348')
+        subject.select_option('Maths')
+        scale(p, 5)
+        subject.select_option('Anglais')
+        scale(p, 25)
+        subject.select_option('EPS')
+        scale(p, 20)
+        subject.select_option('Musique')
+        scale(p, 5)
+        p.locator('#@ui_8440847c0992f66db731').select_option('10')
+        p.locator('#@ui_22b29cdcd3d942bf7f09').fill('7.5')
+        day(p, '2026-12-08')
+        tab(p, 'notes')
+        expect(p.locator('#@ui_5b930a453e6978022c0b')).to_have_value(TODAY)
+        scale(p, 10)
+        assert records(p) == history
+        p.evaluate("""() => {
+            const put = @ui_43b7c75d56f02a885fd7.put
+            @ui_43b7c75d56f02a885fd7.put = async (...args) => {
+                await new Promise(resolve => window.finishGrade = resolve)
+                @ui_43b7c75d56f02a885fd7.put = put
+                return put(...args)
+            }
+        }""")
+        p.locator('#@ui_44b79d9dfc86983fedfe .pri').click()
+        p.locator('#@ui_8440847c0992f66db731').select_option('5')
+        p.locator('#@ui_22b29cdcd3d942bf7f09').fill('3')
+        p.evaluate('finishGrade()')
+        expect(p.locator('#@ui_44b79d9dfc86983fedfe .pri')).to_be_enabled()
+        scale(p, 5)
+        expect(p.locator('#@ui_22b29cdcd3d942bf7f09')).to_have_value('3')
+        saved = records(p)
+        new, = [g for k,g in saved.items() if k not in history]
+        assert new['val'] == 7.5 and new['max'] == 10 and new['date'] == TODAY
+        assert all(saved[k] == g for k, g in history.items())
+    print('PASS latest entry by save time, legacy and custom maxima, draft date and pending write')
+
+
+def presets(browser, url):
+    with journal(browser, url, touch=True) as p:
+        p.set_default_timeout(3900)
+        tab(p,'notes')
+        sub=p.locator('#@ui_2728e471ea47f86ed348')
+        preset=p.locator('#@ui_8440847c0992f66db731')
+        save=p.locator('#@ui_44b79d9dfc86983fedfe .pri')
+        pair=p.locator('#@ui_b092b5bc5e7c7cc9019c')
+        second=p.locator('#@ui_f0d894d3a7aaa5c1b18b')
+        first=p.locator('#@ui_22b29cdcd3d942bf7f09')
+        sub.select_option('Maths')
+        preset.select_option('5')
+        pair.check()
+        first.fill('3')
+        save.click()
+        assert not records(p)
+        second.select_option('4')
+        expect(p.locator('#@ui_07702f418c18c9d2fc54')).to_contain_text('3/4')
+        save.click()
+        expect(p.locator('#@ui_90d88a320426a7cf9cd7')).to_contain_text('3/4 · Две оценки')
+        expect(p.locator('#@ui_90d88a320426a7cf9cd7 .pt')).to_have_text('+2')
+        expect(pair).not_to_be_checked()
+        preset.select_option('4')
+        enter(p,3)
+        expect(p.locator('#@ui_90d88a320426a7cf9cd7 .li').first).not_to_contain_text('Две оценки')
+        preset.select_option('ruPlus')
+        p.locator('#@ui_39afde5de59f5d32b640').get_by_role('button',name='3-',exact=True).tap()
+        expect(p.locator('#@ui_07702f418c18c9d2fc54')).to_contain_text('11/20')
+        pair.check()
+        second.select_option('5+')
+        save.click()
+        expect(p.locator('#@ui_90d88a320426a7cf9cd7')).to_contain_text('3-/5+ · Две оценки')
+        sub.select_option('Musique')
+        preset.select_option('5')
+        pair.check()
+        first.fill('5')
+        second.select_option('5')
+        save.click()
+        expect(p.locator('#@ui_90d88a320426a7cf9cd7')).to_contain_text('5/5 · Две оценки')
+        sub.select_option('EPS')
+        for key,label,value in [('de','1',20),('de','6',0),('us','A',19),
+                                ('usPlus','B+',17.6),('dePlus','2-',15),('gcse','U',0)]:
+            preset.select_option(key)
+            p.locator('#@ui_39afde5de59f5d32b640').get_by_role('button',name=label,exact=True).tap()
+            save.click()
+            expect(first).to_have_value('')
+            row=list(records(p).values())
+            assert any(r.get('mark')==label and r.get('scaleId')==key and r['val']==value for r in row)
+        sub.select_option('Maths')
+        expect(preset).to_have_value('ruPlus')
+        preset.select_option('20')
+        expect(pair).to_be_hidden()
+        enter(p,16)
+        expect(p.locator('#@ui_90d88a320426a7cf9cd7 .li').first).to_contain_text('16/20')
+        saved=export(p)
+        assert len(saved['grades'])==11
+        assert p.evaluate("""data=>{
+          const pair=Object.values(data.grades).find(g=>g.secondMark);
+          pair.secondMark='99';
+          try{ @ui_43b7c75d56f02a885fd7.@ui_229ddd648712bd2e38bd(data);return false }catch{return true}
+        }""",saved)
+    with journal(browser,url,play=False) as p:
+        restore(p,saved)
+        assert records(p)==saved['grades']
+        tab(p,'notes')
+        p.locator('#@ui_2728e471ea47f86ed348').select_option('EPS')
+        expect(p.locator('#@ui_8440847c0992f66db731')).to_have_value('gcse')
+        expect(p.locator('#@ui_90d88a320426a7cf9cd7')).to_contain_text('3-/5+ · Две оценки')
+        row=p.locator('#@ui_90d88a320426a7cf9cd7 .li').filter(has_text='3-/5+')
+        row.locator('[data-del]').click()
+        row.locator('[data-del]').click()
+        expect(row).to_have_count(0)
+        assert len(records(p))==10
+    print('PASS grade presets, two marks, plain ratios, scores, deletion and backup')
+
+
+def layouts(browser, url):
+    for lang in ('ru', 'en', 'fr'):
+        p = browser.new_page(locale=lang, viewport={'width':390,'height':844})
+        p.goto(url)
+        ready(p)
+        enable_play(p)
+        tab(p, 'notes')
+        for width, zoom, maximum in [(390,100,5), (320,150,10), (768,100,20)]:
+            p.set_viewport_size(dict(width=width, height=800))
+            p.evaluate('n=>document.documentElement.style.fontSize=n+"%"', zoom)
+            button = p.locator('#@ui_8440847c0992f66db731')
+            button.select_option(str(maximum))
+            assert min(button.bounding_box()[k] for k in ('width','height')) >= 48
+            p.locator('#@ui_22b29cdcd3d942bf7f09').fill('4.25')
+            scale(p, maximum)
+            assert not (issues := p.evaluate(SCAN)['issues']), (lang,width,issues)
+        p.locator('#@ui_22b29cdcd3d942bf7f09').fill('')
+        p.set_viewport_size(dict(width=320, height=800))
+        p.evaluate('document.documentElement.style.fontSize="150%"')
+        for key in ('usPlus','dePlus','gcse','ruPlus'):
+            p.locator('#@ui_8440847c0992f66db731').select_option(key)
+            if key=='ruPlus':
+                p.locator('#@ui_b092b5bc5e7c7cc9019c').check()
+                p.locator('#@ui_f0d894d3a7aaa5c1b18b').select_option('5+')
+            assert p.locator('#@ui_39afde5de59f5d32b640 button').evaluate_all(
+                'bs=>bs.length>0&&bs.every(b=>b.offsetHeight>=48&&b.offsetWidth>=48)')
+            assert not (issues := p.evaluate(SCAN)['issues']), (lang,key,issues)
+        p.close()
+    print('PASS grade form geometry and 48 px controls in ru, en, fr')
+
+
+if __name__ == '__main__':
+    root = sys.argv[1] if len(sys.argv)>1 else 'www'
+    with ThreadingHTTPServer(('127.0.0.1',0),partial(QuietHandler,directory=root)) as srv:
+        threading.Thread(target=srv.serve_forever,daemon=True).start()
+        with sync_playwright() as pw, pw.chromium.launch(executable_path=os.getenv('CHROMIUM_PATH')) as browser:
+            url=f'http://127.0.0.1:{srv.server_port}'
+            automatic(browser, url)
+            recent_scale(browser, url)
+            drafts(browser, url)
+            presets(browser, url)
+            layouts(browser, url)

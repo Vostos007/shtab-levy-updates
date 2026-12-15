@@ -1,0 +1,148 @@
+"""Run with Playwright and Chromium against the tracker directory or extracted APK assets."""
+import json
+import os
+import sys
+import threading
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from playwright.sync_api import expect, sync_playwright
+
+
+class QuietHandler(SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+def check(page, base_url):
+    def tab(view):
+        page.locator(f'#@ui_abca4de9dd94d3ac2db9 a[data-v="{view}"]').click()
+
+    def group(name):
+        panel = page.locator(f'details[data-g="{name}"]')
+        if panel.evaluate("el => !!el.closest('#@ui_8afceb9f82224d9889bf:not([open])')"):
+            page.locator('#@ui_8afceb9f82224d9889bf > summary').click()
+        if not panel.evaluate("el => el.open"):
+            panel.locator("summary").click()
+        return panel
+
+    def snapshot():
+        return page.evaluate("@ui_43b7c75d56f02a885fd7.snapshot()")
+
+    page.goto(base_url + "/#@ui_e6c825dc529c744f5769")
+    page.locator("#@ui_7ae4495c83dd7323b71c:not([inert])").wait_for()
+    expect(page.locator("#@ui_93e7f12aac88ae0fdb58")).to_be_visible()
+    page.locator("#@ui_4dae29cf780a2467aa89").check()
+    expect(page.locator("#@ui_6ee0eb490ff832101cf8 details[open]")).to_have_count(0)
+    expect(page.locator("#@ui_2f04c373c8a74073b688")).to_be_hidden()
+    assert page.locator("#@ui_6ee0eb490ff832101cf8 details:not(#@ui_d061e69e26d8e3255a94)").count() == 11
+    expect(page.locator("#@ui_8afceb9f82224d9889bf details.grp")).to_have_count(6)
+    expect(page.locator("#@ui_8afceb9f82224d9889bf details.grp").first).to_be_hidden()
+    expect(page.locator("#@ui_6ee0eb490ff832101cf8 details#@ui_d061e69e26d8e3255a94")).to_have_count(1)
+    expect(page.locator("#@ui_783546952a80b309e9a4")).to_have_text("Как в системе · Лес")
+
+
+    group("missions").locator('[data-mg="maison"]').click()
+    page.locator("#@ui_cdabd55cbfa8e752fdc8").fill("9")
+    page.locator("#@ui_db66f042abdb59cd33e8").click()
+    tab("jour")
+    page.locator("#@ui_0fdb53fdc03390b555ac").click()
+    page.locator("#@ui_48ea5a69b63bbabac400").get_by_role("button", name="Дело по дому", exact=True).click()
+    page.locator("#@ui_0fdb53fdc03390b555ac").click()
+    page.get_by_label("Найти или создать миссию", exact=True).fill("QA day mission")
+    page.locator("#@ui_73532fc9b73d17319c6d").click()
+    page.locator('[data-k="maison"]').check()
+    expect(page.locator("#@ui_81a1411694585d571a32")).to_contain_text("дела 1")
+    raw = snapshot()
+    day, = raw["days"].values()
+    house = next(item for item in day["missions"] if item["k"] == "maison")
+    assert house["pts"] == 1
+    templates = raw["settings"]["items"]
+    assert next(item["pts"] for item in templates if item["k"] == "maison") == 1
+    created, = [item for item in templates if item["ru"] == "QA day mission"]
+    assert created["weekdays"] == []
+    assert [item["k"] for item in day["missions"]].count(created["k"]) == 1
+    tab("reglages")
+    expect(page.locator("#@ui_4dfdfb0af5b401b46c97")).to_have_text("не сохранено")
+    page.locator("#@ui_d85c06e67e3c767f747f").click()
+    expect(page.locator("#@ui_2f04c373c8a74073b688")).to_be_hidden()
+    assert snapshot() == raw
+
+    rate = group("points").get_by_role("spinbutton", name="Минут за 1 балл")
+    rate.fill("8")
+    page.evaluate("""() => {
+        const original = @ui_43b7c75d56f02a885fd7.put;
+        @ui_43b7c75d56f02a885fd7.put = async () => { @ui_43b7c75d56f02a885fd7.put = original; throw Error('QA write failed'); };
+    }""")
+    page.locator("#@ui_ce77a1efa486446f1885").click()
+    expect(page.locator("#@ui_4dfdfb0af5b401b46c97")).to_contain_text("QA write failed")
+    assert snapshot() == raw
+    expect(rate).to_have_value("8")
+
+
+    page.evaluate("""() => {
+        const original = @ui_43b7c75d56f02a885fd7.put;
+        @ui_43b7c75d56f02a885fd7.put = async (...args) => {
+            @ui_43b7c75d56f02a885fd7.put = original;
+            await new Promise(resolve => { window.releaseSave = resolve; });
+            return original(...args);
+        };
+    }""")
+    page.locator("#@ui_ce77a1efa486446f1885").click()
+    rate.fill("12")
+    page.evaluate("window.releaseSave()")
+    expect(page.locator("#@ui_ce77a1efa486446f1885")).to_be_enabled()
+    expect(page.locator("#@ui_2f04c373c8a74073b688")).to_be_visible()
+    assert snapshot()["settings"]["rate"] == 8
+    page.locator("#@ui_ce77a1efa486446f1885").click()
+    expect(page.locator("#@ui_4dfdfb0af5b401b46c97")).to_have_text("сохранено")
+    assert snapshot()["settings"]["rate"] == 12
+
+    school = group("school").get_by_role("button", name="Суббота")
+    school.click()
+    expect(school).to_have_attribute("aria-pressed", "true")
+    page.locator("#@ui_ce77a1efa486446f1885").click()
+    expect(page.locator("#@ui_2f04c373c8a74073b688")).to_be_hidden()
+    saved = snapshot()
+    assert 6 in saved["settings"]["schoolWeek"] and saved["days"] == raw["days"]
+    page.reload()
+    page.locator("#@ui_7ae4495c83dd7323b71c:not([inert])").wait_for()
+    expect(group("points").locator('[data-s="rate"]')).to_have_value("12")
+    page.once("dialog", lambda dialog: dialog.dismiss())
+    page.locator("#@ui_f426118d5600299921d2").click()
+    assert snapshot() == saved
+    page.once("dialog", lambda dialog: dialog.accept())
+    page.locator("#@ui_f426118d5600299921d2").click()
+    expect(page.locator('[data-s="rate"]')).to_have_value("10")
+    page.locator("#@ui_d85c06e67e3c767f747f").click()
+    assert snapshot() == saved
+
+    started=page.evaluate('new Date().toISOString()')
+    with page.expect_download() as downloaded:
+        page.locator("#@ui_2e34441a19f27aea286b").click()
+    stamp = page.locator("#@ui_b1d42567c04ad599dbcc")
+    expect(stamp).to_contain_text("Последнее скачивание начато:")
+    expect(page.locator("#@ui_5f28a69aed306a9bea9a")).to_have_text("Скачивание копии начато.")
+    last_download = stamp.inner_text()
+    backup = json.loads(Path(downloaded.value.path()).read_text())
+    assert started <= backup.pop("createdAt") <= page.evaluate('new Date().toISOString()')
+    history = backup.pop("missionHistory")
+    assert backup == dict(saved,version=4)
+    date, = saved["days"]
+    assert set(history) == {date}
+    assert history[date]["cursor"] == len(history[date]["steps"]) == 2
+    page.reload()
+    expect(stamp).to_have_text(last_download)
+    print("PASS draft isolation, discard, failed write and retry, concurrent edits, reset, export and restart")
+
+
+if __name__ == "__main__":
+    directory = sys.argv[1] if len(sys.argv) > 1 else "www"
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(QuietHandler, directory=directory)) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with sync_playwright() as pw:
+            with pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH")) as browser:
+                page = browser.new_page(viewport={"width": 390, "height": 844}, locale="ru-RU")
+                check(page, f"http://127.0.0.1:{server.server_port}")
+        server.shutdown()

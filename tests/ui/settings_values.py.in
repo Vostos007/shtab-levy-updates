@@ -1,0 +1,58 @@
+"""Numeric rules must stay usable after both editing and legacy imports."""
+import os
+import sys
+import threading
+from functools import partial
+from http.server import ThreadingHTTPServer
+from playwright.sync_api import expect, sync_playwright
+from support import QuietHandler, journal, tab
+
+
+def check(browser, url):
+    with journal(browser, url) as page:
+        tab(page, 'reglages')
+        page.locator('#@ui_8afceb9f82224d9889bf > summary').click()
+        page.locator('[data-g="points"] summary').click()
+        rate = page.locator('[data-s="rate"]')
+        rate.fill('0')
+        page.locator('#@ui_ce77a1efa486446f1885').click()
+        expect(page.locator('#@ui_4dfdfb0af5b401b46c97')).to_contain_text('больше нуля')
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')['settings'] is None
+        rate.fill('2.5'); page.locator('#@ui_ce77a1efa486446f1885').click()
+        expect(page.locator('#@ui_4dfdfb0af5b401b46c97')).to_have_text('сохранено')
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')['settings']['rate'] == 2.5
+    with journal(browser, url) as page:
+        tab(page, 'notes')
+        page.locator('#@ui_5b930a453e6978022c0b').fill('10000-01-01')
+        page.locator('#@ui_22b29cdcd3d942bf7f09').fill('16')
+        assert page.locator('#@ui_5b930a453e6978022c0b').evaluate('el => el.validity.rangeOverflow')
+        page.locator('#@ui_44b79d9dfc86983fedfe button.pri').click()
+        assert not page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')['grades']
+        tab(page, 'calendrier')
+        page.locator('#@ui_d27b8c2e1cf51d1e36ee summary').click()
+        page.locator('#@ui_3de4d16effd842018c58').fill('10000-01-01')
+        assert page.locator('#@ui_3de4d16effd842018c58').evaluate('el => el.validity.rangeOverflow')
+        tab(page, 'reglages')
+        page.locator('#@ui_8afceb9f82224d9889bf > summary').click()
+        page.locator('[data-g="points"] summary').click()
+        page.locator('[data-s="startDate"]').fill('10000-01-01')
+        page.locator('#@ui_ce77a1efa486446f1885').click()
+        expect(page.locator('#@ui_4dfdfb0af5b401b46c97')).to_contain_text('Дата начала')
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')['settings'] is None
+    with journal(browser, url, settings={'pivotBase':'1','focusBonus':'2','rate':0},
+                 grades={'g':{'date':'2026-12-07','val':14,'sub':'Français','max':20}}) as page:
+        tab(page, 'jour')
+        expect(page.locator('#@ui_bb9f757a995c0e70ebfc')).to_contain_text('3 б.')
+        expect(page.locator('#@ui_ddc6e2b224d0fd821669')).to_contain_text('1 балл = 10 мин')
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')['settings']['rate'] == 0
+    print('PASS invalid rate cannot break accounting, fractional rate and numeric legacy settings')
+
+
+if __name__ == '__main__':
+    directory = sys.argv[1] if len(sys.argv)>1 else 'www'
+    with ThreadingHTTPServer(('127.0.0.1',0),partial(QuietHandler,directory=directory)) as server:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        with sync_playwright() as pw:
+            with pw.chromium.launch(executable_path=os.getenv('CHROMIUM_PATH')) as browser:
+                check(browser,f'http://127.0.0.1:{server.server_port}')
+        server.shutdown()

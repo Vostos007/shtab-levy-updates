@@ -1,0 +1,99 @@
+"""Verify device appearance independently of the family journal."""
+import json
+import os
+import sys
+import threading
+from functools import partial
+from http.server import ThreadingHTTPServer
+
+from playwright.sync_api import expect, sync_playwright
+from support import QuietHandler, TODAY, journal, tab
+
+
+def check(browser, url):
+    with journal(browser, url, days={TODAY: {"note": "Сохранённая запись"}}) as page:
+        page.emulate_media(color_scheme="light")
+        tab(page, "reglages")
+        panel = page.locator("#@ui_6d1622d0f2bc1a5dba81")
+        panel.locator("summary").click()
+        before = page.evaluate("@ui_43b7c75d56f02a885fd7.snapshot({withHistory:true})")
+        page.locator('#@ui_8afceb9f82224d9889bf > summary').click()
+        page.locator('[data-g="points"] summary').click()
+        rate = page.locator('[data-s="rate"]')
+        rate.fill("19")
+        surfaces = set()
+        for palette in ("Лес", "PinkyDo", "Океан", "Сирень"):
+            panel.get_by_role("radio", name=palette).check()
+            backgrounds = {}
+            for theme in ("Светлая", "Тёмная"):
+                panel.get_by_role("radio", name=theme).check()
+                expect(page.locator("#@ui_783546952a80b309e9a4")).to_have_text(f"{theme} · {palette}")
+                bg = page.locator("body").evaluate("el => getComputedStyle(el).backgroundColor")
+                surfaces.add(bg)
+                backgrounds[theme] = bg
+                assert page.evaluate(r"""() => {
+                    const probe = document.body.appendChild(document.createElement('span'));
+                    function luminance(token) {
+                        probe.style.color = 'var(--' + token + ')';
+                        const rgb = getComputedStyle(probe).color.match(/[\d.]+/g).map(Number);
+                        return rgb.reduce((sum, channel, i) => {
+                            const c = channel / 255;
+                            return sum + [0.2126, 0.7152, 0.0722][i] *
+                                (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+                        }, 0);
+                    }
+                    try {
+                        return ['ink','mut','blue','red','ok','gold'].every(text =>
+                            ['bg','card'].every(surface => {
+                                const [a,b] = [luminance(text),luminance(surface)].sort((x,y) => y-x);
+                                return (a+0.05)/(b+0.05) >= 4.5;
+                            }));
+                    } finally { probe.remove(); }
+                }"""), (theme, palette)
+            panel.get_by_role("radio", name="Как в системе").check()
+            for mode, theme in (("dark", "Тёмная"), ("light", "Светлая")):
+                page.emulate_media(color_scheme=mode)
+                expect(page.locator("body")).to_have_css("background-color", backgrounds[theme])
+        panel.get_by_role("radio", name="Тёмная").check()
+        assert len(surfaces) == 8
+        expect(rate).to_have_value("19")
+        expect(page.locator("#@ui_2f04c373c8a74073b688")).to_be_visible()
+        assert page.evaluate("@ui_43b7c75d56f02a885fd7.snapshot({withHistory:true})") == before
+        page.reload()
+        panel.locator("summary").click()
+        expect(panel.get_by_role("radio", name="Сирень")).to_be_checked()
+        expect(panel.get_by_role("radio", name="Тёмная")).to_be_checked()
+        expect(page.locator("#@ui_2f04c373c8a74073b688")).to_be_hidden()
+        dark = page.locator("body").evaluate("el => getComputedStyle(el).backgroundColor")
+        panel.get_by_role("radio", name="Как в системе").check()
+        expect(page.locator("body")).not_to_have_css("background-color", dark)
+        page.emulate_media(color_scheme="dark")
+        expect(page.locator("body")).to_have_css("background-color", dark)
+        assert page.evaluate("@ui_43b7c75d56f02a885fd7.snapshot({withHistory:true})") == before
+    with journal(browser, url, touch=True) as page:
+        tab(page, "reglages")
+        panel = page.locator("#@ui_6d1622d0f2bc1a5dba81")
+        panel.locator("summary").click()
+        panel.get_by_role("radio", name="Сирень").check()
+        page.locator("#@ui_00117aed39a9c7e1ef6f").set_input_files({
+            "name": "old.json", "mimeType": "application/json",
+            "buffer": json.dumps({"format":"@ui_d0cfd6ca05141f1982c6", "version":1, "days":{TODAY:{"note":"Old copy"}},
+                                  "grades":{}, "events":{}, "settings":None}).encode()})
+        page.get_by_role("button", name="Восстановить", exact=True).click()
+        expect(page.locator("#@ui_5f28a69aed306a9bea9a")).to_contain_text("Копия загружена")
+        expect(page.locator("#@ui_783546952a80b309e9a4")).to_have_text("Как в системе · Сирень")
+        page.evaluate("() => { Storage.prototype.setItem = () => { throw new Error('storage unavailable') } }")
+        if not panel.evaluate("el => el.open"):
+            panel.locator("summary").click()
+        panel.get_by_text("Океан", exact=True).click()
+        expect(panel.get_by_role("radio", name="Сирень")).to_be_checked()
+        expect(page.locator("#@ui_e059ae631cee98dfadab")).to_be_visible()
+
+
+if __name__ == "__main__":
+    directory = sys.argv[1] if len(sys.argv)>1 else "www"
+    with ThreadingHTTPServer(("127.0.0.1",0),partial(QuietHandler,directory=directory)) as server:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        with sync_playwright() as pw, pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH")) as browser:
+            check(browser, f"http://127.0.0.1:{server.server_port}")
+    print("PASS themes, palettes, contrast, restart, backup and draft isolation")

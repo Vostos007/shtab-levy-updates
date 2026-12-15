@@ -1,0 +1,307 @@
+"""Run date rollover and accounting regressions against a tracker directory."""
+import json
+import os
+import sys
+import threading
+from datetime import datetime, timezone
+from functools import partial
+from http.server import ThreadingHTTPServer
+
+from support import QuietHandler, day, enable_play, journal, planner, ready, tab
+from playwright.sync_api import expect, sync_playwright
+
+
+def next_day(page):
+    page.clock.set_fixed_time(datetime(2026, 12, 8, 12, tzinfo=timezone.utc))
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+
+
+def resume(browser, url):
+    with journal(browser, url) as page:
+        next_day(page)
+        expect(page.locator('#@ui_305b998e7ec1b6146f4f')).to_have_value('2026-12-08')
+        page.locator('#@ui_33bfa2a2c55ac2fee2d2').fill('new day')
+        tab(page, 'notes')
+        expect(page.locator('#@ui_5b930a453e6978022c0b')).to_have_value('2026-12-08')
+        page.locator('#@ui_22b29cdcd3d942bf7f09').fill('15')
+        page.get_by_role('button', name='Добавить оценку').click()
+        expect(page.locator('#@ui_90d88a320426a7cf9cd7 .pt')).to_have_count(1)
+        snap = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        assert list(snap['days']) == ['2026-12-08']
+        assert list(snap['grades'].values())[0]['date'] == '2026-12-08'
+
+
+def drafts(browser, url):
+    with journal(browser, url) as page:
+        page.locator('#@ui_33bfa2a2c55ac2fee2d2').fill('old day')
+        next_day(page)
+        expect(page.locator('#@ui_305b998e7ec1b6146f4f')).to_have_value('2026-12-07')
+        page.locator('#@ui_33bfa2a2c55ac2fee2d2').press('End')
+        page.keyboard.type(' continued')
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')['days']['2026-12-07']['note'] == 'old day continued'
+        page.locator('#@ui_358784a42077a40f61bb').click()
+        expect(page.locator('#@ui_305b998e7ec1b6146f4f')).to_have_value('2026-12-08')
+    with journal(browser, url) as page:
+        day(page, '2026-12-03')
+        tab(page, 'notes')
+        page.locator('#@ui_5b930a453e6978022c0b').fill('2026-12-04')
+        page.locator('#@ui_22b29cdcd3d942bf7f09').fill('11')
+        next_day(page)
+        expect(page.locator('#@ui_5b930a453e6978022c0b')).to_have_value('2026-12-04')
+        expect(page.locator('#@ui_22b29cdcd3d942bf7f09')).to_have_value('11')
+        tab(page, 'jour')
+        expect(page.locator('#@ui_305b998e7ec1b6146f4f')).to_have_value('2026-12-03')
+    with journal(browser, url) as page:
+        tab(page, 'calendrier')
+        page.locator('#@ui_c5cd76425e5654ab4450').fill('Calendar draft')
+        page.locator('#@ui_d27b8c2e1cf51d1e36ee summary').click()
+        page.locator('#@ui_3de4d16effd842018c58').fill('2026-12-10')
+        next_day(page)
+        expect(page.locator('#@ui_3de4d16effd842018c58')).to_have_value('2026-12-10')
+        expect(page.locator('#@ui_c5cd76425e5654ab4450')).to_have_value('Calendar draft')
+
+
+def midnight(browser, url):
+    with journal(browser, url) as page:
+        page.locator('#@ui_0fdb53fdc03390b555ac').click()
+        name=page.get_by_label('Найти или создать миссию',exact=True)
+        name.fill('Вчерашняя миссия')
+        page.locator('#@ui_73532fc9b73d17319c6d').focus()
+        next_day(page)
+        expect(page.locator('#@ui_305b998e7ec1b6146f4f')).to_have_value('2026-12-07')
+        expect(name).to_have_value('Вчерашняя миссия')
+        page.locator('#@ui_73532fc9b73d17319c6d').click()
+        expect(page.locator('#@ui_65eb2d37c8d03e80d6c1')).to_be_hidden()
+        assert list(page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')['days'])==['2026-12-07']
+    ctx = browser.new_context(locale="ru-RU", timezone_id='Europe/Paris')
+    try:
+        page = ctx.new_page()
+        page.clock.install(time=datetime(2026, 12, 31, 22, 59, tzinfo=timezone.utc))
+        page.goto(url)
+        ready(page)
+        enable_play(page)
+        page.clock.fast_forward(65000)
+        expect(page.locator('#@ui_305b998e7ec1b6146f4f')).to_have_value('2027-01-01')
+        tab(page, 'calendrier')
+        expect(page.locator('#@ui_de2a90fead844aefbbe6')).to_contain_text('2027')
+    finally:
+        ctx.close()
+
+
+def penalties(browser, url):
+    with journal(browser, url) as page:
+        page.locator('[data-p="cachette"]').click()
+        page.locator('[data-p="dispute"]').click(click_count=2)
+        day(page, '2026-12-08')
+        expect(page.locator('#@ui_3c7df198cb2b6a39dce3')).to_contain_text('играл тайком')
+        expect(page.locator('#@ui_3c7df198cb2b6a39dce3')).to_contain_text('споры при выключении')
+        day(page, '2026-12-09')
+        expect(page.locator('#@ui_3c7df198cb2b6a39dce3')).to_contain_text('играл тайком')
+        day(page, '2026-12-10')
+        expect(page.locator('#@ui_3c7df198cb2b6a39dce3')).to_be_empty()
+        assert list(page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')['days']) == ['2026-12-07']
+        day(page, '2026-12-07')
+        page.locator('[data-p="cachette"]').click()
+        day(page, '2026-12-09')
+        expect(page.locator('#@ui_3c7df198cb2b6a39dce3')).to_be_empty()
+
+
+def unscored_grades(browser, url):
+    grades = {str(n): dict(sub='Maths', val=val, max=20, date=f'2026-12-0{n}', ts=n)
+              for n, val in [(3, 15), (4, 16)]}
+    with journal(browser, url, settings={'gradeMethod':'none'}, grades=grades) as page:
+        tab(page, 'notes')
+        expect(page.locator('#@ui_90d88a320426a7cf9cd7 .pt')).to_have_text(['0','0'])
+        expect(page.locator('#@ui_90d88a320426a7cf9cd7')).to_contain_text('освобождён')
+        tab(page, 'jour')
+        expect(page.locator('#@ui_bb9f757a995c0e70ebfc')).to_contain_text('0 б.')
+
+
+def short_year(browser, url):
+    with journal(browser, url) as page:
+        day(page, '0099-12-31')
+        page.locator('#@ui_c6c1c9a9c8543f1e4cd9').click()
+        expect(page.locator('#@ui_305b998e7ec1b6146f4f')).to_have_value('0100-01-01')
+        page.locator('#@ui_84fd9bac333ad7915434').click()
+        expect(page.locator('#@ui_305b998e7ec1b6146f4f')).to_have_value('0099-12-31')
+
+
+def sparse_history(browser, url):
+    with journal(browser, url) as page:
+
+        page.evaluate("""() => {
+            window.evaluations=0;
+            const points=@ui_5ca32d48788c414e5e3a.points;
+            @ui_5ca32d48788c414e5e3a.points=(...args)=>{window.evaluations++;return points(...args)};
+        }""")
+        data = dict(format='@ui_d0cfd6ca05141f1982c6', version=1, settings={'startDate':'1990-01-01'},
+                    days={'1991-04-04':{'c':{'maison':True}}},
+                    grades={'sample':{'date':'1998-06-02','sub':'Maths','val':16,'max':20}}, events={})
+        tab(page, 'reglages')
+        page.locator('#@ui_00117aed39a9c7e1ef6f').set_input_files({
+            'name':'history.json', 'mimeType':'application/json', 'buffer':json.dumps(data).encode()})
+        page.get_by_role('button',name='Восстановить',exact=True).click()
+        expect(page.locator('#@ui_5f28a69aed306a9bea9a')).to_contain_text('Копия загружена')
+        tab(page, 'jour')
+        expect(page.locator('#@ui_bb9f757a995c0e70ebfc')).to_contain_text('3 б.')
+        day(page, '1991-04-04')
+        expect(page.locator('#@ui_81a1411694585d571a32')).to_contain_text('дела 1')
+        day(page, '1998-06-02')
+        expect(page.locator('#@ui_81a1411694585d571a32')).to_contain_text('оценки +2')
+        day(page, '2006-01-04')
+        expect(page.locator('#@ui_81a1411694585d571a32')).to_contain_text('из вчера 3')
+        page.locator('#@ui_358784a42077a40f61bb').click()
+        expect(page.locator('#@ui_81a1411694585d571a32')).to_contain_text('из вчера 3')
+        assert page.evaluate('window.evaluations') < 10000
+        snap = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        assert snap['days'] == data['days'] and snap['grades'] == data['grades']
+
+
+def calendar_context(browser, url):
+    with journal(browser, url) as page:
+        day(page, '2024-01-31')
+        tab(page, 'calendrier')
+        expect(page.locator('#@ui_de2a90fead844aefbbe6')).to_contain_text('январь 2024')
+        expect(page.locator('#@ui_f28c5d59eb1307e88ffc button.sel')).to_have_attribute('data-cd', '2024-01-31')
+        page.locator('#@ui_126912a56378add0c9bf').click()
+        expect(page.locator('#@ui_f28c5d59eb1307e88ffc button.sel')).to_have_attribute('data-cd', '2024-02-29')
+        expect(page.locator('#@ui_3de4d16effd842018c58')).to_have_value('2024-02-29')
+        page.locator('#@ui_c5cd76425e5654ab4450').fill('Rehearsal')
+        page.locator('#@ui_f28c5d59eb1307e88ffc [data-cd="2024-02-23"]').click()
+        expect(page.locator('#@ui_3de4d16effd842018c58')).to_have_value('2024-02-29')
+        expect(page.locator('#@ui_233c52ca5363d1e41e99')).to_contain_text('29 февраля 2024')
+        expect(page.locator('#@ui_c5cd76425e5654ab4450')).to_have_value('Rehearsal')
+        page.locator('#@ui_3ee5f6c4cea4c7d87000').click()
+        expect(page.locator('#@ui_305b998e7ec1b6146f4f')).to_have_value('2024-02-23')
+        tab(page, 'calendrier')
+        expect(page.locator('#@ui_233c52ca5363d1e41e99')).to_be_visible()
+        page.locator('#@ui_e4bb341779151d554027').click()
+        expect(page.locator('#@ui_f28c5d59eb1307e88ffc button.sel')).to_have_attribute('data-cd', '2024-02-29')
+        expect(page.locator('#@ui_6efc43d38f2a4ef370af')).to_contain_text('Rehearsal')
+        expect(page.locator('#@ui_c5cd76425e5654ab4450')).to_be_visible()
+        expect(page.locator('#@ui_2883f7c4dc20949c5463')).to_be_hidden()
+        expect(page.locator('#@ui_233c52ca5363d1e41e99')).to_be_hidden()
+        page.locator('#@ui_c5cd76425e5654ab4450').fill('Discard this draft')
+        page.locator('#@ui_b2389c253335a79052ac').click()
+        expect(page.locator('#@ui_b8e945660ab5a7e929f1')).to_be_visible()
+        page.locator('#@ui_b8e945660ab5a7e929f1').click()
+        expect(page.locator('#@ui_3de4d16effd842018c58')).to_have_value('2024-01-29')
+        expect(page.locator('#@ui_c5cd76425e5654ab4450')).to_have_value('')
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')['days'] == {}
+
+
+def fresh_grade(browser, url):
+    with journal(browser, url) as page:
+        tab(page, 'calendrier')
+        page.locator('#@ui_b2389c253335a79052ac').click()
+        tab(page, 'notes')
+        date = page.locator('#@ui_5b930a453e6978022c0b')
+        expect(date).to_have_value('2026-12-07', timeout=1500)
+        tab(page, 'jour')
+        page.locator('#@ui_84fd9bac333ad7915434').click()
+        tab(page, 'notes')
+        expect(date).to_have_value('2026-12-07', timeout=1500)
+        page.locator('#@ui_2728e471ea47f86ed348').select_option('Maths')
+        page.locator('#@ui_8440847c0992f66db731').select_option('5')
+        next_day(page)
+        expect(date).to_have_value('2026-12-08')
+        expect(page.locator('#@ui_8440847c0992f66db731')).to_have_value('5')
+        date.fill('2026-11-02')
+        page.locator('#@ui_22b29cdcd3d942bf7f09').fill('4')
+        page.locator('#@ui_0686ef896454def3f91c').click()
+        expect(date).to_have_value('2026-12-08')
+        expect(page.locator('#@ui_22b29cdcd3d942bf7f09')).to_have_value('4')
+        page.locator('#@ui_44b79d9dfc86983fedfe .pri').click()
+        expect(page.locator('#@ui_90d88a320426a7cf9cd7 .pt')).to_have_count(1)
+        expect(date).to_have_value('2026-12-08')
+        row, = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')['grades'].values()
+        assert (row['date'], row['sub'], row['val'], row['max']) == ('2026-12-08','Maths',4,5)
+
+
+def grade_context(browser, url):
+    with journal(browser, url) as page:
+        day(page, '2026-09-10')
+        tab(page, 'notes')
+        expect(page.locator('#@ui_5b930a453e6978022c0b')).to_have_value('2026-09-10')
+        page.locator('#@ui_2728e471ea47f86ed348').select_option('Maths')
+        day(page, '2026-09-11')
+        tab(page, 'notes')
+        expect(page.locator('#@ui_5b930a453e6978022c0b')).to_have_value('2026-09-10')
+        expect(page.locator('#@ui_2728e471ea47f86ed348')).to_have_value('Maths')
+        page.locator('#@ui_5b930a453e6978022c0b').fill('2026-09-03')
+        page.locator('#@ui_22b29cdcd3d942bf7f09').fill('13.5')
+        next_day(page)
+        day(page, '2026-09-12')
+        tab(page, 'notes')
+        expect(page.locator('#@ui_5b930a453e6978022c0b')).to_have_value('2026-09-03')
+        expect(page.locator('#@ui_22b29cdcd3d942bf7f09')).to_have_value('13.5')
+        page.locator('#@ui_44b79d9dfc86983fedfe .pri').click()
+        expect(page.locator('#@ui_22b29cdcd3d942bf7f09')).to_have_value('')
+        expect(page.locator('#@ui_5b930a453e6978022c0b')).to_have_value('2026-09-12')
+        snap = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        assert [(g['date'], g['sub'], g['val']) for g in snap['grades'].values()] == [('2026-09-03','Maths',13.5)]
+        assert snap['days'] == {}
+
+
+def event_types(browser, url):
+    event = {'title':'Previous test','date':'2026-12-05','rep':'w','kind':'ds','time':'12:00','note':'Bring music', 'skip':['2026-12-19']}
+    with journal(browser, url, events={'previous':event}) as page:
+        day(page, '2026-12-06')
+        tab(page, 'calendrier')
+        expect(page.locator('#@ui_77f04a0ca506e70571a3')).to_have_value('other')
+        page.locator('#@ui_c5cd76425e5654ab4450').fill('Family outing')
+        page.locator('#@ui_e4bb341779151d554027').click()
+        expect(page.locator('#@ui_6efc43d38f2a4ef370af')).to_contain_text('Family outing')
+        tab(page, 'jour')
+        planner(page)
+        expect(page.locator('#@ui_3e98c10d0937fcf24189 option').first).to_contain_text('без школы')
+        day(page, '2026-12-12')
+        planner(page)
+        expect(page.locator('#@ui_3e98c10d0937fcf24189 option').first).to_contain_text('учебный')
+        tab(page, 'calendrier')
+        page.locator('#@ui_6efc43d38f2a4ef370af [data-ee]').click()
+        expect(page.locator('#@ui_77f04a0ca506e70571a3')).to_have_value('ds')
+        expect(page.locator('#@ui_7c23fbe0f035e2209e06')).to_have_value('w')
+        expect(page.locator('#@ui_3de4d16effd842018c58')).to_have_value('2026-12-05')
+        expect(page.locator('#@ui_233c52ca5363d1e41e99')).to_contain_text('5 декабря 2026')
+        expect(page.locator('#@ui_e6836137d1864de4db99')).to_have_value('Bring music')
+        page.locator('#@ui_d27b8c2e1cf51d1e36ee summary').click()
+        expect(page.locator('#@ui_7c23fbe0f035e2209e06')).to_be_hidden()
+        page.locator('#@ui_e4bb341779151d554027').click()
+        expect(page.locator('#@ui_c5cd76425e5654ab4450')).to_be_visible()
+        expect(page.locator('#@ui_2883f7c4dc20949c5463')).to_be_hidden()
+        expect(page.locator('#@ui_f28c5d59eb1307e88ffc button.sel')).to_have_attribute('data-cd', '2026-12-12')
+        page.locator('#@ui_6efc43d38f2a4ef370af [data-ee]').click()
+        page.locator('#@ui_b8e945660ab5a7e929f1').click()
+        expect(page.locator('#@ui_6efc43d38f2a4ef370af [data-ee]')).to_be_focused()
+        expect(page.locator('#@ui_77f04a0ca506e70571a3')).to_have_value('other')
+        page.locator('#@ui_6efc43d38f2a4ef370af [data-ed]').click()
+        page.locator('#@ui_6efc43d38f2a4ef370af [data-ed]').click()
+        expect(page.locator('#@ui_6efc43d38f2a4ef370af')).not_to_contain_text('Previous test')
+        data = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+        assert data['events']['previous'] == dict(event, skip=['2026-12-19','2026-12-12'])
+        assert next(e for e in data['events'].values() if e['title']=='Family outing') == {
+            'title':'Family outing', 'date':'2026-12-06', 'time':'', 'kind':'other', 'rep':'', 'note':''}
+        page.reload()
+        ready(page)
+        assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')['events'] == data['events']
+
+
+if __name__ == '__main__':
+    directory = sys.argv[1] if len(sys.argv)>1 else 'www'
+    failed=[]
+    with ThreadingHTTPServer(('127.0.0.1', 0), partial(QuietHandler, directory=directory)) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with sync_playwright() as pw:
+            with pw.chromium.launch(executable_path=os.getenv('CHROMIUM_PATH')) as browser:
+                for scenario in (resume, drafts, midnight, penalties, unscored_grades, short_year, sparse_history,
+                                 calendar_context, fresh_grade, grade_context, event_types):
+                    try:
+                        scenario(browser, f'http://127.0.0.1:{server.server_port}')
+                        print('PASS',scenario.__name__,flush=True)
+                    except Exception as error:
+                        print('FAIL',scenario.__name__,str(error),flush=True)
+                        failed.append(scenario.__name__)
+        server.shutdown()
+    if failed:
+        raise AssertionError(failed)

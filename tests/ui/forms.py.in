@@ -1,0 +1,169 @@
+"""Exercise mobile forms against an isolated tracker directory."""
+import os
+import sys
+import threading
+from functools import partial
+from http.server import ThreadingHTTPServer
+
+from playwright.sync_api import expect, sync_playwright
+from support import QuietHandler, enable_play, ready, tab
+
+
+def check(browser, url):
+    page = browser.new_page(locale="ru-RU", viewport={'width': 320, 'height': 650})
+    page.add_init_script('''window.pickerCount=0;window.Capacitor={isNativePlatform:()=>true,
+      Plugins:{JournalFiles:{
+        lastExport:async()=>({savedAt:0}),addListener:(name,fn)=>{window.exportSaved=fn},
+        save:()=>{pickerCount++;return new Promise((ok,fail)=>{window.finishPicker=ok;window.cancelPicker=fail})}
+      }}};''')
+    page.goto(url)
+    ready(page)
+    enable_play(page)
+
+    page.evaluate('''() => {window.writes=[];const put=@ui_43b7c75d56f02a885fd7.put;@ui_43b7c75d56f02a885fd7.put=async(...args)=>{
+      await new Promise((ok,fail)=>writes.push({ok,fail}));return put(...args)}}''')
+    tab(page, 'notes')
+    grade = page.locator('#@ui_22b29cdcd3d942bf7f09')
+    add_grade = page.locator('#@ui_44b79d9dfc86983fedfe button.pri')
+    grade.fill('15')
+    add_grade.click()
+    page.locator('#@ui_44b79d9dfc86983fedfe').evaluate('el => el.requestSubmit()')
+    assert page.evaluate('writes.length') == 1
+    expect(add_grade).to_be_disabled()
+    grade.fill('18')
+    page.evaluate('writes.shift().ok()')
+    expect(add_grade).to_be_enabled()
+    expect(grade).to_have_value('18')
+    assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot().then(s=>Object.values(s.grades).map(x=>x.val))') == [15]
+    add_grade.click()
+    page.evaluate("writes.shift().fail(Error('QA disk busy'))")
+    expect(add_grade).to_be_enabled()
+    expect(grade).to_have_value('18')
+    maximum = page.locator('#@ui_859d571685c28437f4db')
+    page.locator('#@ui_8440847c0992f66db731').select_option('custom')
+    maximum.fill('')
+    add_grade.click()
+    assert page.evaluate('writes.length') == 0
+    maximum.fill('10')
+    expect(page.locator('#@ui_07702f418c18c9d2fc54')).to_contain_text('выше максимума')
+    with page.expect_event('dialog', lambda d:'18' in d.message and '10' in d.message):
+        page.once('dialog', lambda d:d.dismiss())
+        add_grade.click()
+    assert page.evaluate('writes.length') == 0
+    expect(grade).to_have_value('18')
+    page.once('dialog', lambda d:d.accept())
+    add_grade.click()
+    page.evaluate('writes.shift().ok()')
+    expect(add_grade).to_be_enabled()
+    assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot().then(s=>Object.keys(s.grades).length)') == 2
+    delete_grade = page.locator('[data-del]').first
+    delete_grade.click()
+    page.keyboard.press('Escape')
+    expect(delete_grade).to_have_text('✕')
+    delete_grade.click()
+    tab(page, 'jour')
+    tab(page, 'notes')
+    expect(delete_grade).to_have_text('✕')
+    expect(page.locator('[data-del]')).to_have_count(2)
+    print('PASS duplicate grade, next draft and failed-write retry')
+
+    tab(page, 'calendrier')
+    name = page.locator('#@ui_c5cd76425e5654ab4450')
+    date = page.locator('#@ui_3de4d16effd842018c58')
+    submit = page.locator('#@ui_e4bb341779151d554027')
+    details = page.locator('#@ui_d27b8c2e1cf51d1e36ee summary')
+    expect(name).to_be_visible()
+    expect(submit).to_have_text('Добавить')
+    for field in ('#@ui_3de4d16effd842018c58', '#@ui_2883f7c4dc20949c5463', '#@ui_77f04a0ca506e70571a3', '#@ui_7c23fbe0f035e2209e06', '#@ui_e6836137d1864de4db99'):
+        expect(page.locator(field)).to_be_hidden()
+    name.fill('Discard')
+    expect(name).to_be_focused()
+    page.locator('#@ui_b8e945660ab5a7e929f1').click()
+    expect(name).to_be_focused()
+    expect(name).to_have_value('')
+    name.fill('QA rehearsal')
+    details.focus()
+    details.press('Enter')
+    date.fill('2027-01-03')
+    page.locator('#@ui_126912a56378add0c9bf').click()
+    expect(date).to_have_value('2027-01-03')
+    submit.click()
+    page.locator('#@ui_dee37da3c397abd31045').evaluate('el => el.requestSubmit()')
+    assert page.evaluate('writes.length') == 1
+    name.fill('QA second draft')
+    page.evaluate('writes.shift().ok()')
+    expect(submit).to_be_enabled()
+    expect(name).to_have_value('QA second draft')
+    records = page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot().then(s=>Object.values(s.events))')
+    assert [(r['title'], r['date']) for r in records] == [('QA rehearsal', '2027-01-03')]
+    tab(page, 'jour')
+    page.locator('#@ui_305b998e7ec1b6146f4f').fill('2027-01-03')
+    tab(page, 'calendrier')
+    with page.expect_event('dialog', lambda d:'Несохранённые' in d.message):
+        page.once('dialog', lambda d:d.dismiss())
+        page.locator('[data-ee]').click()
+    expect(name).to_have_value('QA second draft')
+    page.once('dialog', lambda d:d.accept())
+    page.locator('[data-ee]').click()
+    expect(submit).to_have_text('Сохранить')
+    page.locator('[data-ed]').click()
+    page.locator('[data-ed]').click()
+    expect(page.locator('[data-ee]')).to_have_count(0)
+    expect(date).to_be_hidden()
+    expect(submit).to_have_text('Добавить')
+    expect(name).to_have_value('')
+    assert page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot().then(s=>Object.keys(s.events).length)') == 0
+    print('PASS chosen event date, double submission, subsequent draft and delete during edit')
+
+    tab(page, 'reglages')
+    export = page.locator('#@ui_2e34441a19f27aea286b')
+    expect(page.locator('#@ui_b1d42567c04ad599dbcc')).to_be_hidden()
+    export.click()
+    export.evaluate('el => el.click()')
+    expect(export).to_be_disabled()
+
+    expect(page.locator('#@ui_5f28a69aed306a9bea9a')).to_have_text('')
+    page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+    assert page.evaluate('pickerCount') == 1
+    page.evaluate("cancelPicker(Error('Отменено'))")
+    expect(export).to_be_enabled()
+    expect(page.locator('#@ui_b1d42567c04ad599dbcc')).to_be_hidden()
+    export.click()
+    page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+    assert page.evaluate('pickerCount') == 2
+    page.evaluate('() => {const result={savedAt:Date.now(),recorded:true};exportSaved(result);finishPicker(result)}')
+    expect(page.locator('#@ui_5f28a69aed306a9bea9a')).to_have_text('Копия сохранена.')
+    stamp = page.locator('#@ui_b1d42567c04ad599dbcc')
+    expect(stamp).to_contain_text('Последняя копия:')
+    last_success = stamp.inner_text()
+    export.click()
+    page.evaluate('@ui_43b7c75d56f02a885fd7.snapshot()')
+    assert page.evaluate('pickerCount') == 3
+    page.evaluate("cancelPicker(Error('Не удалось записать копию'))")
+    expect(page.locator('#@ui_5f28a69aed306a9bea9a')).to_contain_text('Копия не сохранена')
+    expect(stamp).to_have_text(last_success)
+    print('PASS single native export picker, cancellation and retry')
+
+    tab(page, 'jour')
+    page.locator('[data-mission-menu]').first.click()
+    edit = page.locator('#@ui_d5519d3c29a3b2a29be7 [data-edit-day]').first
+    edit.click()
+    page.locator('#@ui_db66f042abdb59cd33e8').focus()
+    page.keyboard.press('Tab')
+    expect(page.locator('#@ui_c98411f3a1289251b04c')).to_be_focused()
+    page.keyboard.press('Shift+Tab')
+    expect(page.locator('#@ui_db66f042abdb59cd33e8')).to_be_focused()
+    page.keyboard.press('Escape')
+    expect(edit).to_be_focused()
+    print('PASS modal keyboard focus and return to invoking button')
+    page.close()
+
+
+if __name__ == '__main__':
+    directory = sys.argv[1] if len(sys.argv) > 1 else 'www'
+    with ThreadingHTTPServer(('127.0.0.1', 0), partial(QuietHandler, directory=directory)) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        with sync_playwright() as pw:
+            with pw.chromium.launch(executable_path=os.getenv('CHROMIUM_PATH')) as browser:
+                check(browser, f'http://127.0.0.1:{server.server_port}')
+        server.shutdown()
