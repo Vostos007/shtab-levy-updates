@@ -1,0 +1,76 @@
+import json, os, re, sys, threading
+from copy import deepcopy
+from datetime import datetime, timezone
+from functools import partial
+from http.server import ThreadingHTTPServer
+from playwright.sync_api import expect, sync_playwright
+from alignment import SCAN
+from support import (QuietHandler, TODAY, day, day_options, export, journal,
+    mission_menu, ready, tab, add, restore, details, edit_fields, WISH, PROMISE,
+    STEPS, name_child, pick, navigate)
+from support import planner
+def grades_and_dates(browser, url):
+    record = {'date': '2026-12-04', 'sub': 'Maths', 'val': 16, 'max': 20}
+    with journal(browser, url) as p:
+        tab(p, 'notes')
+        p.locator('#@ui_2728e471ea47f86ed348').select_option(label='Maths')
+        p.locator('#@ui_5b930a453e6978022c0b').fill(record['date'])
+        p.locator('#@ui_22b29cdcd3d942bf7f09').fill('16')
+        p.get_by_role('button', name='Добавить оценку').click()
+        expect(p.locator('#@ui_90d88a320426a7cf9cd7')).to_contain_text('+2')
+        day(p, record['date'])
+        expect(p.locator('#@ui_81a1411694585d571a32')).to_contain_text('оценки +2')
+        expect(p.locator('#@ui_35ba87a05f5ae9161381 .sel b')).to_have_text('2')
+        expect(p.locator('#@ui_bb9f757a995c0e70ebfc')).to_contain_text('2 б.')
+        tab(p, 'calendrier')
+        expect(p.locator('#@ui_25480c7b2ea303ddc468')).to_contain_text('Баллы 2')
+        assert export(p)['days'] == {}
+    future = dict(record, date='2026-12-10')
+    with journal(browser, url, settings={'startDate': TODAY, 'focus': ['Maths'], 'libCount': 1}, grades={'pre': record, 'planned': future}) as p:
+        tab(p, 'notes')
+        expect(p.locator('#@ui_90d88a320426a7cf9cd7')).to_contain_text('до начала журнала')
+        expect(p.locator('#@ui_90d88a320426a7cf9cd7')).to_contain_text('прогноз')
+        maths = p.locator('#@ui_a975c06f4f66b808c05c .li').filter(has_text='Maths')
+        expect(maths).not_to_contain_text('освобождён')
+        expect(p.locator('#@ui_b217fbe72009b7227a81')).not_to_contain_text('приоритетные предметы освобождены')
+        tab(p, 'jour')
+        expect(p.locator('#@ui_bb9f757a995c0e70ebfc')).to_contain_text('0 б.')
+        day(p, '2026-12-09')
+        expect(p.locator('#@ui_81a1411694585d571a32')).to_contain_text('дела 0')
+        day(p, future['date'])
+        expect(p.locator('#@ui_81a1411694585d571a32')).to_contain_text('оценки +8')
+        p.clock.set_fixed_time(datetime(2026, 12, 10, 12, tzinfo=timezone.utc))
+        p.reload()
+        ready(p)
+        tab(p, 'notes')
+        expect(maths).to_contain_text('освобождён')
+        tab(p, 'jour')
+        expect(p.locator('#@ui_bb9f757a995c0e70ebfc')).to_contain_text('8 б.')
+    print('PASS grade-only dates, explicit start, day/week/calendar totals, projections and arrival of a future grade')
+
+def legacy_and_labels(browser, url):
+    prior = '2026-12-01'
+    with journal(browser, url, settings={'carry': False}, days={prior: {'c': {'piano': True}}, TODAY: {'missions': []}}) as p:
+        day(p, prior)
+        expect(p.locator('[data-qk="piano"]')).to_have_value('10')
+        p.locator('[data-qk="piano"]').fill('0')
+        expect(p.locator('#@ui_6c417c59c8b4a6a48066')).to_contain_text('пианино 0/')
+        expect(p.locator('#@ui_81a1411694585d571a32')).to_contain_text('дела 0')
+        day(p, TODAY)
+        planner(p)
+        expect(p.locator('#@ui_e996ad33d9e5ee7c3150')).not_to_contain_text('Пианино')
+        expect(p.locator('#@ui_afbe6ebd0c8d87b22f20')).to_have_text('Баллы без срока действия')
+        day(p, '2026-12-08')
+        expect(p.locator('#@ui_81a1411694585d571a32')).to_contain_text('Расчёта за эту дату пока нет')
+        day(p, '2026-11-30')
+        expect(p.locator('#@ui_81a1411694585d571a32')).to_contain_text('до даты начала')
+        assert export(p)['days'][prior]['q']['piano'] == 0
+    print('PASS explicit zero overrides legacy completion, history, carry and date labels')
+
+if __name__ == "__main__":
+    with ThreadingHTTPServer(("127.0.0.1",0),partial(QuietHandler,directory=sys.argv[1])) as server:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        url=f"http://127.0.0.1:{server.server_port}"
+        with sync_playwright() as pw, pw.chromium.launch(executable_path=os.getenv("CHROMIUM_PATH")) as browser:
+            grades_and_dates(browser, url)
+            legacy_and_labels(browser, url)
