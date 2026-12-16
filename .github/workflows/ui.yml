@@ -11,6 +11,7 @@ on:
       - 'tests/ui_check.py'
       - 'tests/ui-duration.json'
       - 'tests/ui-requirements.txt'
+      - 'tests/ubuntu.sh'
       - 'tests/release.py'
       - 'web/geometry.js'
 permissions: {}
@@ -36,7 +37,7 @@ jobs:
           git init -q
           git fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
-          git checkout FETCH_HEAD -- tests/ui tests/ui-duration.json tests/ui_check.py tests/ui-requirements.txt tests/release.py web/geometry.js
+          git checkout FETCH_HEAD -- tests/ui tests/ui-duration.json tests/ui_check.py tests/ui-requirements.txt tests/release.py tests/ubuntu.sh web/geometry.js
       - name: Resolve release metadata
         env:
           GH_TOKEN: ${{ github.token }}
@@ -44,8 +45,7 @@ jobs:
       - name: Install pinned browser driver
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0" >/dev/null
-          sudo apt-get update -qq
-          sudo apt-get install -y fonts-roboto-unhinted
+          bash tests/ubuntu.sh fonts-roboto-unhinted
           mkdir -p "$HOME/.config/fontconfig"
           printf '%s\n' '<fontconfig><match target="pattern"><edit name="family" mode="prepend"><string>Roboto</string></edit></match></fontconfig>' > "$HOME/.config/fontconfig/fonts.conf"
           fc-match system-ui | grep -F Roboto

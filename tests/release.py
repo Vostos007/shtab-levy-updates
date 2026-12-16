@@ -85,12 +85,29 @@ def snapshot():
             shell("rm", "-f", path)
 
 
+def wait_for_focus():
+    # Activity launch can finish before WindowManager hands off input.
+    deadline = time.monotonic() + 20
+    stable = 0
+    samples = {"missing": 0, "other": 0, "app": 0}
+    while time.monotonic() < deadline:
+        windows = [line for line in shell("dumpsys", "window").splitlines()
+                   if "mCurrentFocus=" in line]
+        focused = any(PACKAGE + "/" in line for line in windows)
+        state = "app" if focused else "other" if any("Window{" in w for w in windows) else "missing"
+        samples[state] += 1
+        stable = stable + 1 if focused else 0
+        if stable == 2:
+            print("Focus samples", samples, flush=True)
+            return
+        time.sleep(0.35)
+    raise SystemExit(f"Application focus did not settle: {samples}")
+
+
 def launch(errors):
     result = shell("am", "start", "-W", "-S", "-n", PACKAGE + "/.MainActivity")
     require("Status: ok" in result, "Launch failed")
-    time.sleep(6)
-    require(any("mCurrentFocus=" in line and PACKAGE + "/" in line for line in
-                shell("dumpsys", "window").splitlines()), "Application lost focus")
+    wait_for_focus()
     pss = re.search(r"TOTAL PSS:\s*(\d+)", shell("dumpsys", "meminfo", PACKAGE))
     elapsed = re.search(r"TotalTime:\s*(\d+)", result)
     require(pss and elapsed, "Missing launch measurements")
