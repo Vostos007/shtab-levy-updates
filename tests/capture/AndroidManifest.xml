@@ -1,0 +1,5 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="example.capture">
+    <uses-sdk android:minSdkVersion="35" android:targetSdkVersion="36"/>
+    <application android:allowBackup="false" android:label="Emulator UI test"/>
+    <instrumentation android:name=".Capture" android:targetPackage="example.capture"/>
+</manifest>
