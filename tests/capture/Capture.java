@@ -26,6 +26,10 @@ public final class Capture extends Instrumentation {
             AccessibilityServiceInfo info = ui.getServiceInfo();
             info.flags |= AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
             ui.setServiceInfo(info);
+            // Request virtual children before measuring idle. A cold WebView may
+            // only start publishing its accessibility tree on the first query.
+            AccessibilityNodeInfo initial = ui.getRootInActiveWindow();
+            if (initial != null) requestWebView(initial);
             ui.waitForIdle(1000, 10000);
             // The first accessibility connection can precede WebView's child tree.
             long deadline = android.os.SystemClock.uptimeMillis() + 3000;
@@ -33,7 +37,7 @@ public final class Capture extends Instrumentation {
             while (true) {
                 ui.clearCache();
                 AccessibilityNodeInfo root = ui.getRootInActiveWindow();
-                bytes = root == null || pendingWebView(root) ? null : serialize(root);
+                bytes = root == null ? null : serialize(root);
                 if (bytes != null) break;
                 if (android.os.SystemClock.uptimeMillis() >= deadline) {
                     result.putString("failure", root == null ? "NoWindow" : "IncompleteTree");
@@ -64,6 +68,17 @@ public final class Capture extends Instrumentation {
         return bytes;
     }
 
+    private static void requestWebView(AccessibilityNodeInfo node) {
+        if ("android.webkit.WebView".equals(node.getClassName())) {
+            node.refresh();
+            return;
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child != null) requestWebView(child);
+        }
+    }
+
     private static boolean pendingWebView(AccessibilityNodeInfo node) {
         if ("android.webkit.WebView".equals(node.getClassName())) return node.getChildCount() == 0;
         for (int i = 0; i < node.getChildCount(); i++) {
@@ -74,6 +89,7 @@ public final class Capture extends Instrumentation {
     }
 
     private static boolean visit(XmlSerializer xml, AccessibilityNodeInfo node) throws IOException {
+        if ("android.webkit.WebView".equals(node.getClassName()) && node.getChildCount() == 0) return false;
         Rect bounds = new Rect();
         node.getBoundsInScreen(bounds);
         xml.startTag(null, "node");
@@ -85,7 +101,10 @@ public final class Capture extends Instrumentation {
         xml.attribute(null, "bounds", bounds.toShortString());
         for (int i = 0; i < node.getChildCount(); i++) {
             AccessibilityNodeInfo child = node.getChild(i);
-            if (child == null || (child.isVisibleToUser() && !visit(xml, child))) return false;
+            if (child == null) return false;
+            if (child.isVisibleToUser()) {
+                if (!visit(xml, child)) return false;
+            } else if (pendingWebView(child)) return false;
         }
         xml.endTag(null, "node");
         return true;
