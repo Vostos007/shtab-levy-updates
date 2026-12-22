@@ -26,15 +26,18 @@ public final class Capture extends Instrumentation {
             AccessibilityServiceInfo info = ui.getServiceInfo();
             info.flags |= AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
             ui.setServiceInfo(info);
+            // Idle can precede WebView accessibility initialization. Share the
+            // existing 10s idle + 3s capture budget across both readiness checks.
+            long deadline = android.os.SystemClock.uptimeMillis() + 13000;
+            AccessibilityNodeInfo initial = ui.getRootInActiveWindow();
+            if (initial != null) pendingWebView(initial);
             ui.waitForIdle(1000, 10000);
-            // The first accessibility connection can precede WebView's child tree.
-            long deadline = android.os.SystemClock.uptimeMillis() + 3000;
             ByteArrayOutputStream bytes;
             while (true) {
                 ui.clearCache();
                 AccessibilityNodeInfo root = ui.getRootInActiveWindow();
                 bytes = root == null || pendingWebView(root) ? null : serialize(root);
-                if (bytes != null) break;
+                if (bytes != null && android.os.SystemClock.uptimeMillis() <= deadline) break;
                 if (android.os.SystemClock.uptimeMillis() >= deadline) {
                     result.putString("failure", root == null ? "NoWindow" : "IncompleteTree");
                     finish(android.app.Activity.RESULT_CANCELED, result);

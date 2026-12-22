@@ -86,15 +86,20 @@ jobs:
             boot provider "$provider" 5556
             lib=$(adb shell dumpsys package com.google.android.webview | awk '/TrichromeLibrary.apk/{print $1; exit}')
             web=$(adb shell pm path com.google.android.webview | cut -d: -f2)
-            test -n "$lib" && test -n "$web"
             fetch_package() {
+              local file="$RUNNER_TEMP/$2.apk" digest
+              [[ $1 =~ ^/[a-zA-Z0-9._/+=~-]+\.apk$ ]] || exit 1
               echo "Reading SDK provider $2"
               timeout 90 adb wait-for-device
-              adb pull "$1" "$RUNNER_TEMP/$2.apk" || return 1
-              "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$RUNNER_TEMP/$2.apk"
+              # Stream without the ADB sync protocol. Reject truncated output even
+              # if the transport reports a successful exit.
+              digest=$(timeout 90 adb shell -T sha256sum "$1")
+              timeout 90 adb shell -T cat "$1" > "$file"
+              printf '%s  %s\n' "${digest%% *}" "$file" | sha256sum -c -
+              "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$file"
             }
-            fetch_package "$lib" lib || { sleep 5; fetch_package "$lib" lib; }
-            fetch_package "$web" web || { sleep 5; fetch_package "$web" web; }
+            fetch_package "$lib" lib
+            fetch_package "$web" web
             echo "Closing provider"
             adb emu kill
             timeout 60 adb wait-for-disconnect
