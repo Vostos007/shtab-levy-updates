@@ -4,7 +4,7 @@ on:
     types: [published]
   workflow_dispatch:
   push:
-    paths: ['tests/ubuntu.sh', '.github/workflows/audit.yml', 'tests/release.py', '.github/workflows/release.yml']
+    paths: ['tests/ubuntu.sh', '.github/workflows/audit.yml', 'tests/release.py', 'tests/capture/**', '.github/workflows/release.yml']
 permissions: {}
 concurrency:
   group: release-${{ github.event_name }}-${{ github.ref }}
@@ -27,7 +27,7 @@ jobs:
           git init -q
           git fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
           test "$(git rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
-          git checkout FETCH_HEAD -- tests/ubuntu.sh
+          git checkout FETCH_HEAD -- tests/ubuntu.sh tests/capture
           git show FETCH_HEAD:tests/release.py > release.py
       - name: Resolve public release metadata
         env:
@@ -78,7 +78,6 @@ jobs:
             df -h "$RUNNER_TEMP"
             adb shell cmd connectivity airplane-mode enable
             adb shell svc wifi disable
-            adb shell input keyevent 82
           }
           # API 30 ships WebView 91. Update only the browser on the disposable
           # device using the SDK's signed provider, without sharing APK files.
@@ -110,6 +109,10 @@ jobs:
             adb install "$RUNNER_TEMP/lib.apk"
             adb install -r "$RUNNER_TEMP/web.apk"
             adb shell dumpsys webviewupdate | head -5
+          fi
+          if [[ $API == 35 ]]; then
+            "$tools/sdkmanager" "platforms;android-36" >/dev/null
+            bash tests/capture/install.sh
           fi
       - name: Verify downloads, signature, upgrade and display
         env:

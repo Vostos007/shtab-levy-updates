@@ -1,4 +1,6 @@
 """Black-box checks for public releases. Never print device contents."""
+import base64
+import functools
 import hashlib
 import json
 import os
@@ -62,7 +64,23 @@ def shell(*args):
     return run("adb", "shell", *args).decode().strip()
 
 
+@functools.lru_cache(maxsize=1)
+def android_15():
+    return shell("getprop", "ro.build.version.sdk") == "35"
+
+
 def snapshot():
+    if android_15():
+        # The API 35 shell dumper can crash in Binder teardown. Require a
+        # complete, successful instrumentation result from the live window.
+        result = shell("am", "instrument", "-w", "-r", "example.capture/.Capture")
+        tree = re.search(r"^INSTRUMENTATION_RESULT: tree=(\S+)$", result, re.M)
+        failure = re.search(r"^INSTRUMENTATION_RESULT: failure=([A-Za-z]{1,48})$", result, re.M)
+        require(not failure and tree and result.endswith("INSTRUMENTATION_CODE: -1"),
+                "UI capture failed: " + (failure[1] if failure else "invalid instrumentation response"))
+        return ET.fromstring(base64.b64decode(tree[1], validate=True))
+
+
     # A failed dump can exit zero and leave an earlier XML file in place.
     for attempt in range(2):
         path = f"/data/local/tmp/view-{uuid.uuid4().hex}.xml"
@@ -85,18 +103,65 @@ def snapshot():
             shell("rm", "-f", path)
 
 
-def wait_for_focus():
-    # Activity launch can finish before WindowManager hands off input.
+def focus_state(dump, home):
+    # Never publish window titles, device contents or raw dumps.
+    window = next((line for line in dump.splitlines() if "mCurrentFocus=" in line), "")
+    if "Window{" not in window:
+        return "missing"
+    if "Application Not Responding" in window or "Application Error" in window:
+        return "system-error"
+    if PACKAGE + "/" in window:
+        return "app"
+    if "FallbackHome" in window or "googlesdksetup" in window:
+        return "setup"
+    if home and home + "/" in window:
+        return "home"
+    if "StatusBar" in window or "NotificationShade" in window or "Keyguard" in window:
+        return "system-ui"
+    if "permissioncontroller" in window:
+        return "permission"
+    return "other"
+
+
+def wait_for_home():
+    # Boot completion and package availability precede the launcher on fresh images.
+    # This gate runs only before the first launch, never on a running app.
+    deadline = time.monotonic() + 60
+    samples = {}
+    previous = None
+    while time.monotonic() < deadline:
+        home = None
+        if shell("settings", "get", "secure", "user_setup_complete") == "1":
+            resolved = shell("cmd", "package", "resolve-activity", "--brief",
+                             "-a", "android.intent.action.MAIN", "-c", "android.intent.category.HOME")
+            match = re.search(r"^([\w.]+)/[\w.$]+$", resolved, re.M)
+            if match:
+                home = match[1]
+        dump = shell("dumpsys", "window")
+        state = focus_state(dump, home)
+        if state == "home" and not any("mFocusedApp=" in line and home + "/" in line
+                                       for line in dump.splitlines()):
+            state = "transition"
+        samples[state] = samples.get(state, 0) + 1
+        require(state != "system-error", "Android system error before launch")
+        if state == "home" and previous == home:
+            print("Launcher samples", samples, flush=True)
+            return home
+        previous = home if state == "home" else None
+        time.sleep(0.35)
+    raise SystemExit(f"Launcher did not settle: {samples}")
+
+
+def wait_for_focus(home=None):
+    # Observe the original launch only. Never dismiss an overlay or relaunch.
     deadline = time.monotonic() + 20
     stable = 0
     samples = {"missing": 0, "other": 0, "app": 0}
     while time.monotonic() < deadline:
-        windows = [line for line in shell("dumpsys", "window").splitlines()
-                   if "mCurrentFocus=" in line]
-        focused = any(PACKAGE + "/" in line for line in windows)
-        state = "app" if focused else "other" if any("Window{" in w for w in windows) else "missing"
-        samples[state] += 1
-        stable = stable + 1 if focused else 0
+        state = focus_state(shell("dumpsys", "window"), home)
+        samples[state] = samples.get(state, 0) + 1
+        require(state != "system-error", "Android system error during launch")
+        stable = stable + 1 if state == "app" else 0
         if stable == 2:
             print("Focus samples", samples, flush=True)
             return
@@ -104,10 +169,10 @@ def wait_for_focus():
     raise SystemExit(f"Application focus did not settle: {samples}")
 
 
-def launch(errors):
+def launch(errors, home=None):
     result = shell("am", "start", "-W", "-S", "-n", PACKAGE + "/.MainActivity")
     require("Status: ok" in result, "Launch failed")
-    wait_for_focus()
+    wait_for_focus(home)
     pss = re.search(r"TOTAL PSS:\s*(\d+)", shell("dumpsys", "meminfo", PACKAGE))
     elapsed = re.search(r"TotalTime:\s*(\d+)", result)
     require(pss and elapsed, "Missing launch measurements")
@@ -210,13 +275,15 @@ if __name__ == "__main__":
         require(os.getenv("RUNNER_ENVIRONMENT") == "github-hosted" and
                 shell("getprop", "ro.kernel.qemu") == "1", "Disposable emulator required")
         print("Guest RAM KiB", shell("cat", "/proc/meminfo").split()[1], flush=True)
+        shell("input", "keyevent", "KEYCODE_WAKEUP")
+        shell("wm", "dismiss-keyguard")
+        wait_for_home()
         shell("wm", "size", os.environ["SIZE"])
         shell("wm", "density", os.environ["DENSITY"])
-        shell("input", "keyevent", "82")
         errors = []
         run("adb", "install", "old.apk")
-        launch(errors)
-        extended = shell("getprop", "ro.build.version.sdk") == "35"
+        launch(errors, wait_for_home())
+        extended = android_15()
         if extended:
             seed_calendar()
         run("adb", "install", "-r", "new.apk")

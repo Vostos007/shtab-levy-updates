@@ -14,6 +14,7 @@ jobs:
       - name: Check public logs without checkout or artifact extraction
         env:
           GH_TOKEN: ${{ github.token }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
           python3 - <<'PY'
@@ -36,23 +37,33 @@ jobs:
           base = f"runs/{run}/"
           if json.loads(read(base+"artifacts"))["total_count"]:
               raise SystemExit("Unexpected artifact")
-          jobs = json.loads(read(base+"jobs?per_page=100"))
-          if not jobs["jobs"] or len(jobs["jobs"]) != jobs["total_count"]:
-              raise SystemExit("Incomplete job list")
-          forbidden = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----|github_pat_[A-Za-z0-9_]{40,}|gh[pousr]_[A-Za-z0-9]{30,}|/Users/(?!runner/)[^/\s]+/|<hierarchy rotation=|data:image/[^;]+;base64,[A-Za-z0-9+/]{80,}|Authorization:\s*Bearer\s+[A-Za-z0-9_.-]{16,}", re.I)
-          expected = sorted(j["name"] for j in jobs["jobs"] if j["conclusion"] != "skipped")
-          with zipfile.ZipFile(io.BytesIO(read(base+"logs"))) as logs:
-              seen = []
-              for item in logs.infolist():
-                  match = re.fullmatch(r"[0-9]+_(.+)\.txt", item.filename)
-                  if not match:
-                      continue
-                  if not 0 < item.file_size <= 16 * 1024 * 1024:
-                      raise SystemExit("Unexpected log size")
-                  if forbidden.search(logs.read(item)):
-                      raise SystemExit("Potential sensitive output. Review the source run privately.")
-                  seen.append(match[1])
-              if not expected or sorted(seen) != expected:
-                  raise SystemExit("Incomplete log archive")
-          print("Public output checked", run)
+          forbidden = re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----|github_pat_[A-Za-z0-9_]{40,}|gh[pousr]_[A-Za-z0-9]{30,}|/Users/(?!runner/)[^/\s]+/|<hierarchy rotation=|INSTRUMENTATION_RESULT:\s*tree=[A-Za-z0-9+/]{80,}|data:image/[^;]+;base64,[A-Za-z0-9+/]{80,}|Authorization:\s*Bearer\s+[A-Za-z0-9_.-]{16,}", re.I)
+          attempt = int(os.environ["RUN_ATTEMPT"])
+          if attempt < 1:
+              raise SystemExit("Invalid attempt")
+          # GitHub assigns new IDs even to jobs carried forward from an older attempt.
+          verified = set()
+          for number in range(1, attempt + 1):
+              prefix = base + f"attempts/{number}/"
+              jobs = json.loads(read(prefix+"jobs?per_page=100"))
+              if not jobs["jobs"] or len(jobs["jobs"]) != jobs["total_count"]:
+                  raise SystemExit("Incomplete job list")
+              executions = [(j["name"], j["runner_id"], j["started_at"], j["completed_at"], j["conclusion"])
+                            for j in jobs["jobs"] if j["conclusion"] != "skipped"]
+              expected = sorted(key[0] for key in executions if key not in verified)
+              with zipfile.ZipFile(io.BytesIO(read(prefix+"logs"))) as logs:
+                  seen = []
+                  for item in logs.infolist():
+                      match = re.fullmatch(r"[0-9]+_(.+)\.txt", item.filename)
+                      if not match:
+                          continue
+                      if not 0 < item.file_size <= 16 * 1024 * 1024:
+                          raise SystemExit("Unexpected log size")
+                      if forbidden.search(logs.read(item)):
+                          raise SystemExit("Potential sensitive output. Review the source run privately.")
+                      seen.append(match[1])
+                  if not expected or sorted(seen) != expected:
+                      raise SystemExit("Incomplete log archive")
+              verified.update(executions)
+          print("Public output checked", run, attempt)
           PY

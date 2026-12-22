@@ -6,6 +6,7 @@ build="$sdk/build-tools/36.0.0"
 platform="$sdk/platforms/android-36/android.jar"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
+python3 -B tests/focus_test.py
 for zone in Europe/Paris America/New_York Asia/Tokyo; do
   TZ="$zone" node --test tests/dates.test.cjs
 done
